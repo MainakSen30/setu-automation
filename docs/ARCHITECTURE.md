@@ -1,0 +1,408 @@
+# Setu — Architecture Proposal
+
+**Status:** Proposal for the initial engineering foundation. Only the minimal Go API scaffold described in [Current state](#2-current-state-implemented) exists today. Everything else in this document is a proposed design, not implemented software.
+
+**Related documents:** [README.md](../README.md) · [docs/PRODUCT.md](PRODUCT.md)
+
+---
+
+## 1. Context and goals
+
+Setu is an India-first integration and workflow automation platform for small and medium-sized manufacturers. It connects existing business applications (initially candidate connectors for Microsoft Excel, TallyPrime and Zoho Inventory) and automates data movement between them.
+
+The architecture aims to support:
+
+- **Clean modular boundaries** so the system can evolve without a rewrite.
+- **Strict multi-tenant isolation** of application data and credentials.
+- **Reliable, idempotent workflow execution** with visible failures and safe recovery.
+- **Extensible connectors**, including cloud APIs and customer-local software.
+- **Security-first operation**, particularly around credentials and customer networks.
+- **Operability**: structured logs, metrics, traces and health signals from the start.
+
+Guiding constraint: **modular monolith before microservices**. One Go module, one repository, clear internal packages, and separate process roles (API and workers) only where runtime characteristics require it. No unnecessary abstractions.
+
+---
+
+## 2. Current state (implemented)
+
+The repository currently contains a minimal, runnable Go API:
+
+| Component | Location | Responsibility today |
+| --- | --- | --- |
+| API entry point | `cmd/api/main.go` | Loads configuration, wires the logger and HTTP server, listens for `SIGINT`/`SIGTERM`, runs graceful shutdown. |
+| Configuration | `internal/config` | Loads and validates `SETU_HTTP_ADDR` (default `:8090`). |
+| HTTP server | `internal/httpserver` | Chi router, request ID, structured request logging, panic recovery, JSON error responses, `GET /health`, server timeouts, graceful shutdown. |
+| Platform | `internal/platform` | Structured JSON logger built on `log/slog`. |
+
+Explicitly **not present**: database, migrations, Redis, queues, authentication, organisations, credentials, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
+
+The current request path is:
+
+```text
+client → httpserver (middleware) → GET /health → {"status":"ok"}
+```
+
+---
+
+## 3. Target architecture (proposed)
+
+```text
+                    ┌───────────────────────────────────────────────┐
+  Browser / API ───▶│ API layer                                      │
+  client            │ HTTP · authN/authZ · validation · org context  │
+                    └───────────────────────┬───────────────────────┘
+                                            │ in-process calls
+                    ┌───────────────────────▼───────────────────────┐
+                    │ Business logic (modular monolith)              │
+                    │ organisations · connections · workflows        │
+                    │ integration registry · execution orchestration │
+                    └───────┬───────────────────────┬───────────────┘
+                            │                       │
+                 ┌──────────▼─────────┐   ┌─────────▼─────────────┐
+                 │ PostgreSQL          │   │ Redis                  │
+                 │ system of record:   │   │ job queues · leases ·  │
+                 │ tenants, workflows, │   │ cache · rate limits    │
+                 │ executions, outbox  │   └─────────┬─────────────┘
+                 └──────────▲─────────┘             │
+                            │                       │
+                    ┌───────┴───────────────────────▼───────────────┐
+                    │ Background workers                             │
+                    │ execution engine · retries · dead-letter       │
+                    └───────┬───────────────────────────┬───────────┘
+                            │                           │
+              ┌─────────────▼─────────────┐   ┌─────────▼──────────────┐
+              │ Cloud connectors          │   │ Local connector service │
+              │ Excel · Zoho Inventory    │   │ (agent gateway, mTLS)   │
+              └─────────────┬─────────────┘   └─────────▲──────────────┘
+                            │ HTTPS                     │ outbound only
+                   External cloud APIs                  │ (HTTPS/WSS)
+                                                ┌───────┴──────────────┐
+                                                │ Local connector agent │
+                                                │ (customer network)    │
+                                                └───────┬──────────────┘
+                                                        │ local
+                                                ┌───────▼──────────────┐
+                                                │ TallyPrime (LAN)      │
+                                                └──────────────────────┘
+```
+
+The API and worker processes come from the same Go module and share domain packages. They can start as a single process if operationally simpler, then split into separate deployments when load or isolation requires it.
+
+### Proposed module layout
+
+Package names are indicative; they will be introduced only as each capability is built.
+
+```text
+cmd/
+  api/            API process
+  worker/         Background worker process (later)
+internal/
+  config/         Configuration loading and validation
+  httpserver/     HTTP transport for the API
+  platform/       Logging, telemetry, shared process concerns
+  tenancy/        Organisations, users, memberships, roles
+  auth/           Authentication and session/token handling
+  connections/    Per-organisation connections and integration registry
+  credentials/    Secret storage, envelope encryption, OAuth token lifecycle
+  connectors/     Connector contract and per-application adapters
+  workflows/      Workflow definitions, validation, versioning, mapping
+  triggers/       Trigger registration, webhooks, polling, schedules
+  execution/      Execution engine, retries, failure handling
+  queue/          Job enqueue/consume contract and Redis implementation
+  store/          PostgreSQL access and migrations
+```
+
+---
+
+## 4. Component responsibilities
+
+### 4.1 API layer
+
+- Terminates HTTP, decodes and validates requests, and encodes responses (JSON, consistent error shape).
+- Authenticates the caller and resolves the organisation context and role. Authorises every operation against that context.
+- Maps domain errors to HTTP status codes; never leaks internal error details or secrets to clients.
+- Exposes health, readiness and (later) metrics endpoints.
+- Contains **no business logic**; handlers call domain services.
+
+**Today:** minimal `internal/httpserver` with `GET /health`, request IDs, logging, panic recovery, 404/405 JSON responses.
+
+### 4.2 Configuration management
+
+- Process configuration comes from environment variables (with optional secret injection via the deployment platform), validated at startup; invalid configuration fails fast.
+- Non-secret, environment-specific settings validated in one place (`internal/config`).
+- Secrets (database credentials, encryption keys, OAuth client secrets, signing keys) are never committed, never logged and are loaded from a secret manager or environment injection in production.
+- Configuration is passed explicitly into components; no hidden global config.
+
+**Today:** `SETU_HTTP_ADDR` only. Future additions: database DSN, Redis address, encryption key references, OAuth client credentials, telemetry exporters, public base URL, environment name.
+
+### 4.3 Business logic
+
+- Domain services own business rules, invariants and transaction boundaries.
+- Depend on explicit interfaces for storage, queueing and external connectors, defined by the consumer where practical.
+- Operate on an explicit organisation context; never rely on HTTP request state.
+- Return typed, wrapped errors so callers can classify outcomes without string matching.
+
+### 4.4 Organisation and tenancy management
+
+- An **organisation** is the tenant boundary. Users belong to one or more organisations through memberships with roles (for example owner, admin, member).
+- Organisation context is derived from the authenticated session or API credential — never from a client-supplied organisation ID alone.
+- Membership and role checks happen before any domain operation.
+- Tenant lifecycle (creation, suspension, deletion) and data export/deletion are explicit operations.
+
+### 4.5 Integration registry
+
+- A catalog of supported applications and connector versions, describing metadata, available triggers, actions, fields and auth type.
+- The registry powers the future UI and validates workflow definitions against what each connector offers.
+- Distinct from a **connection**: the registry describes "Zoho Inventory"; a connection is one organisation's authorised Zoho Inventory account.
+- Connectors are versioned so field mappings and workflows remain reproducible.
+
+### 4.6 Credential management
+
+- Stores per-organisation, per-connection credentials (OAuth tokens, API keys, agent credentials) separately from general application data.
+- **Envelope encryption at rest**: a key management service (or, at minimum, a dedicated master key held outside the database) wraps per-record data encryption keys. Plaintext credentials never reach PostgreSQL, logs, traces or error messages.
+- OAuth tokens are refreshed proactively, stored with expiry and scope metadata, and revoked on disconnection. Minimum required scopes only.
+- Credentials are decrypted only inside the execution context that needs them, held in memory briefly, and never returned through the API.
+- Every credential use and change is auditable. Rotation and revocation procedures are documented and tested.
+
+### 4.7 Connector architecture
+
+Connectors are isolated adapters that translate between Setu's internal model and an external application. Proposed contract:
+
+- **Metadata:** identity, version, auth type, supported triggers, actions and field schemas.
+- **Auth:** connect, callback/exchange, refresh, revoke, test connection.
+- **Triggers:** register/deregister webhooks or subscriptions; poll changes from a cursor; verify inbound webhook signatures; normalise events.
+- **Actions:** execute an action with validated, mapped inputs; return normalised results.
+- **Errors:** classify failures (transient, rate-limited, authentication, validation, permanent) so the execution engine can decide whether to retry.
+
+Cloud connectors wrap external HTTP APIs with explicit timeouts, bounded retries for safe requests, rate-limit awareness and per-organisation throttling. Each connector lives in its own package with tests against recorded fixtures and, where feasible, sandbox accounts. Connector code must not know about HTTP handlers or persistence; the execution engine calls it with explicit inputs and context.
+
+### 4.8 Workflow definitions
+
+- A workflow belongs to one organisation and consists of a trigger, one or more actions/steps, field mappings, and execution settings (for example retry policy).
+- Definitions are validated on save: referenced connections, registry versions, required fields and mapping types must be valid.
+- **Versioned and immutable once published.** Editing creates a new version; an execution always references the exact version it ran, so history and retries are reproducible.
+- Stored in PostgreSQL (structured JSONB for the definition graph, with indexed columns for identity and status). Secrets are never embedded; steps reference credentials by connection ID.
+- Field mapping supports direct references from trigger/step data to action inputs, with explicit data conversion; complex expressions are deferred until validated need.
+
+### 4.9 Trigger management
+
+- Trigger types: **webhook** (push from external app), **polling** (connector checks for changes since a cursor), **schedule** (time-based), and **manual** (user-initiated).
+- Responsibilities: register and maintain external subscriptions (webhook endpoints or scheduled checks), verify and authenticate inbound events, resolve the target organisation and workflow, and enqueue an event for execution.
+- **Webhook endpoints** are public by necessity, so each is validated: signature verification where the provider supports it, timestamp/replay checks, payload size limits, rate limiting, and workflow lookup only from verified identifiers. Webhook secrets are per-connection and rotatable.
+- **Polling** stores per-trigger cursors/watermarks and deduplicates events. Duplicate deliveries (common with webhooks and at-least-once polling) are deduplicated before creating executions.
+- Trigger lifecycle follows connection and workflow state: disabling a workflow or disconnecting an application stops new events and removes external subscriptions where supported.
+
+### 4.10 Workflow execution engine
+
+The execution engine turns a trigger event into durable, observable, idempotent steps. Planned behaviour:
+
+1. **Create execution.** A trigger event creates a uniquely identified execution (UUIDv7-style sortable ID) referencing the organisation, workflow version and an idempotency key derived from the trigger event. Duplicate events return the existing execution.
+2. **Persist before work.** Execution and step state are written to PostgreSQL and a job is enqueued transactionally (outbox pattern) so accepted work is never lost.
+3. **Run steps.** A worker claims the job with a lease, loads the workflow version, resolves connections, executes steps in order with timeouts, maps outputs into later steps, and records each step attempt.
+4. **Classify failures.** Each error is classified (transient, rate-limited, authentication, validation, permanent, unknown) and the retry policy is applied per step.
+5. **Retry or finish.** Transient failures are retried with backoff; exhausted or non-retryable runs are marked failed and moved to dead-letter state with full context. Success records outputs and completion time.
+6. **Manual recovery.** An operator or authorised user can retry a failed run from the failed step, or replay a dead-lettered execution, once the underlying cause is fixed. Recovery actions are audited and remain idempotent.
+
+Execution concurrency is bounded per organisation and per connector so one tenant cannot exhaust shared capacity. Execution history records timings, attempt counts, sanitised inputs/outputs and error classifications, without storing credentials.
+
+### 4.11 Background processing
+
+- Long-running and externally triggered work runs outside HTTP request lifetimes.
+- A queue (Redis-backed, library and data structure chosen in P3) coordinates jobs; PostgreSQL remains the source of truth for execution state.
+- Workers use **visibility timeouts / leases with heartbeats**, so a crashed worker's job is reclaimed; handlers are idempotent and safe to redeliver.
+- Scheduled jobs (polling triggers, cleanup, retries) use the same worker infrastructure.
+- Workers shut down gracefully: stop claiming new work, finish or release in-flight leases.
+- Job payloads carry identifiers, not secrets or large payloads; workers reload authoritative state from PostgreSQL.
+
+### 4.12 PostgreSQL
+
+- **System of record** for organisations, users, memberships, connections (metadata), workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries.
+- Accessed with `pgx` using parameterised queries; no ORM unless adopted deliberately later.
+- Schema changes are managed with versioned migrations (tool selected in P1). Every tenant-owned table includes `organisation_id` and appropriate composite indexes.
+- Transactions cover state changes that must be atomic (for example execution state + outbox insert).
+- Operational requirements: automated backups with point-in-time recovery, encryption at rest, least-privilege database roles per process, connection pooling, and tested restore procedures.
+
+### 4.13 Redis
+
+- **Not a system of record.** Used for job queues, short-lived leases/locks, caching and rate limiting.
+- Data loss is tolerable: durable state lives in PostgreSQL and can be rebuilt or recovered; jobs can be re-enqueued from stored state.
+- Keys are namespaced by environment and, where tenant-specific, by organisation.
+- Not exposed publicly; authenticated, encrypted in transit, with memory and eviction policies configured for queue safety.
+
+### 4.14 Local connector agent
+
+See [section 8](#8-local-connector-architecture-proposed). In summary: an outbound-only Go agent installed in the customer's network, enrolled to a specific organisation and connection, executing local connector operations against TallyPrime on behalf of the cloud execution engine.
+
+### 4.15 Observability
+
+- **Logs:** structured JSON via `log/slog` (already in place for the API). Requests, executions and connector calls carry correlation identifiers: `request_id`, `organisation_id`, `execution_id`, `connection_id`. Logs never include credentials, tokens or full sensitive payloads.
+- **Traces:** OpenTelemetry tracing across API requests, queue processing, execution steps and outbound connector calls, propagated through job metadata.
+- **Metrics:** Prometheus metrics for HTTP latency/error rate, queue depth and job age, execution throughput and success/failure by error class, connector latency and rate-limit events, retry and dead-letter counts.
+- **Health:** liveness (`/health`, process is running) and readiness (dependencies reachable) separated when dependencies are added.
+- **Alerting:** queue backlog, elevated failure or dead-letter rates, credential refresh failures, webhook verification failures and agent disconnections.
+
+---
+
+## 5. Multi-tenancy
+
+**Requirement:** every organisation's application data and credentials must be strictly isolated from every other organisation's.
+
+Proposed controls, applied together (defence in depth):
+
+1. **Tenant-scoped identity.** Every authenticated principal resolves to explicit memberships. The organisation context is set by authentication, and every query is scoped by `organisation_id` taken from that context.
+2. **Data model.** Every tenant-owned table carries `organisation_id NOT NULL` and references to other tenant rows use composite keys or are validated against the same organisation. Global tables (connector registry, reference data) are explicitly allow-listed.
+3. **Data access layer.** Repositories require an organisation-scoped handle; there is no unscoped query path for tenant data in application code. PostgreSQL row-level security (RLS) will be evaluated as an additional safety net; if adopted, the application role runs without bypass and the tenant setting is applied per transaction.
+4. **Authorisation.** Role checks (owner/admin/member) run before domain actions. Object access always re-checks that the object belongs to the caller's organisation, preventing cross-tenant access through guessed IDs.
+5. **Background work.** Jobs carry `organisation_id` and re-verify ownership of every referenced connection, credential and workflow before acting.
+6. **Credentials.** Encryption keys and records are scoped per tenant; decryption requests are authorised against organisation and connection.
+7. **Caches, queues and logs.** Cache keys and rate-limit buckets include the organisation; logs and traces tag `organisation_id`; metrics avoid high-cardinality tenant labels.
+8. **Testing.** Automated tests explicitly attempt cross-tenant reads and writes for each resource and must fail closed.
+
+---
+
+## 6. Execution reliability
+
+Workflow execution involves external systems that fail, slow down, rate-limit and occasionally duplicate requests. The engine is designed around at-least-once delivery with idempotent effects.
+
+### Required behaviours (target state — not yet implemented)
+
+- **Unique execution identifiers.** Every trigger event and execution gets a unique, sortable identifier. Executions reference the workflow version, organisation, trigger and correlation IDs.
+- **Idempotency.**
+  - *Trigger level:* duplicate webhook deliveries or overlapping polls map to one execution via a deduplication key.
+  - *Step level:* every step has an idempotency key. Steps that create external records check for an existing result before creating, or use connector-native idempotency mechanisms where available.
+  - *Recovery level:* manual retries reuse the same step idempotency key, so a retry after an ambiguous failure does not duplicate records.
+- **Retry policies.**
+  - Per-error-class decisions: retry transient network errors, timeouts, 5xx responses and rate limits (honouring `Retry-After`); do not retry validation or permission errors.
+  - Exponential backoff with jitter and a maximum attempt count and deadline per step and per execution, configurable per workflow with safe defaults.
+  - Authentication failures pause the run and mark the connection as needing reconnection rather than burning retries.
+- **Failure classification.** Every failure is recorded with a class — transient, rate-limited, authentication, validation, permanent, unknown — plus a safe error message and provider details. Classification drives retry, user messaging and alerting.
+- **Dead-letter handling.** Executions that exhaust retries or hit non-retryable failures are parked in a dead-letter state with complete step context. Dead-lettered runs do not disappear; they are visible to users and operators and count toward alerting.
+- **Execution history.** Immutable, append-only records of each execution and step attempt: status, timestamps, attempt number, duration, classified error and sanitised input/output summary. Retained per a documented retention policy; never contains raw credentials.
+- **Manual recovery.** Authorised users or operators can retry a failed execution from the failed step, or replay a dead-lettered run, after fixing the cause (for example reconnecting an app or correcting a mapping). Recovery is explicit, audited, idempotent and creates new attempt records without erasing history.
+
+### Delivery semantics
+
+- Trigger delivery and queue processing are **at least once**.
+- Connector actions are designed to be **idempotent**, giving effectively-once outcomes wherever the external application allows detection of duplicates.
+- The system never silently drops a failed execution: every run ends in a terminal state (succeeded, failed/dead-lettered, cancelled) that is visible and recoverable.
+
+---
+
+## 7. Security
+
+Security is a design constraint, not a later hardening phase.
+
+### Credential protection
+
+- **Encrypt external application credentials at rest** using envelope encryption (per-record data keys wrapped by a KMS-held master key). The database never stores plaintext tokens or keys.
+- Separate encryption context per organisation/connection; key rotation and re-encryption supported without downtime.
+- Credentials are excluded from logs, traces, metrics, error messages, API responses and database backups in plaintext.
+
+### OAuth token handling
+
+- Authorisation Code flow with PKCE and unpredictable `state` values; exact redirect URI allow-listing.
+- Request the minimum scopes required for the connector's declared capabilities.
+- Store access and refresh tokens encrypted, with expiry metadata. Refresh in a controlled path; handle refresh failure by flagging the connection for reconnection.
+- Revoke tokens on disconnect or organisation offboarding where the provider supports it.
+- Never place tokens in URLs, browser storage, logs or analytics.
+
+### Webhook security
+
+- Verify webhook signatures using the provider's scheme (HMAC or asymmetric) before processing; reject invalid or unsigned requests.
+- Validate timestamps and reject stale deliveries to limit replay; rely on deduplication for repeated valid events.
+- Enforce payload size limits, timeouts and per-source rate limits on public endpoints.
+- Support secret rotation per connection. Return minimal acknowledgements that do not leak whether a workflow exists.
+
+### Tenant boundary enforcement
+
+See [Multi-tenancy](#5-multi-tenancy). Cross-tenant isolation is enforced at the data access layer, authorised at the domain layer and verified by dedicated tests.
+
+### Least privilege
+
+- Application, worker and migration database roles have only the privileges each needs.
+- Internal services and cloud resources use scoped identities; no shared root credentials; human production access is restricted, audited and requires strong authentication.
+- Connectors request only the scopes needed for their actions; local agents run with minimal local permissions.
+- Outbound network egress restricted to required destinations where practical.
+
+### Local accounting software exposure
+
+- **Never expose local accounting software directly to the public internet.** No port-forwarding, no public tunnels into TallyPrime, no inbound connections to the customer's network.
+- All communication is initiated outbound by the local agent to Setu, over mutually authenticated encrypted channels with short-lived, revocable credentials.
+
+### Additional baseline practices
+
+- TLS everywhere (external and internal service connections); secure headers and strict input validation at the API edge.
+- Secrets scanning and dependency review in CI; no secrets committed to the repository.
+- Audit logging of authentication events, connection changes, credential use and workflow modifications.
+- Data protection aligned with applicable Indian requirements (including the Digital Personal Data Protection Act, 2023) and customer contracts; data residency and retention choices reviewed before commercial launch.
+
+---
+
+## 8. Local connector architecture (proposed)
+
+> **This section is an architectural proposal only. No agent or local connector code exists.**
+
+### Problem
+
+TallyPrime is typically installed on a Windows machine inside the customer's office or factory network, often behind NAT with no public IP. It may be switched off when unused, and exposing it to the internet would create unacceptable security risk. Yet TallyPrime is the accounting and stock system of record for many target customers.
+
+### Proposed approach
+
+- A lightweight **Go agent** is installed by the customer on a Windows machine that can reach the TallyPrime instance on the local network.
+- The agent only makes **outbound connections** to Setu's cloud infrastructure. It never listens for inbound connections from the internet, and the customer never opens firewall ports.
+- **Enrolment:** an organisation admin creates a connection in Setu and generates a short-lived, single-use enrolment token. The agent is installed, enrolled with that token (bound to the organisation and connection), and receives its own credentials — ideally a client certificate for mutual TLS plus revocable agent identity.
+- **Channel:** the agent maintains an outbound mutually authenticated connection (HTTPS long-polling initially; a persistent secure WebSocket or gRPC stream may be evaluated) to a cloud **local connector service**. The channel is used to deliver assigned work items and return results. The agent does not receive credentials for other connections or organisations.
+- **Work execution:** the cloud execution engine enqueues a connector operation (for example "create sales voucher" or "read stock summary") addressed to a specific connection/agent. The local connector service dispatches it over the agent's channel. The agent validates the request, performs the local TallyPrime integration (Tally XML/HTTP gateway, ODBC or TDL-based interface — selected during P4 feasibility work), and returns a structured result or classified error.
+- **Reliability:** work items carry execution and idempotency identifiers. If the connection drops, the cloud keeps the work pending until the agent reconnects or the step times out. The agent de-duplicates re-delivered operations where the local interface permits it, and reports deterministic errors when Tally is unavailable.
+- **Versioning:** the agent and cloud protocol are versioned; the cloud advertises supported protocol versions and the agent reports its version and capabilities on connect.
+- **Credentials and revocation:** agent credentials are stored hashed/certificate-based server-side, rotated on schedule, and revocable from the Setu UI. Disconnecting a connection immediately invalidates its agent credentials.
+- **Tally credentials:** any Tally-specific secrets stay on the customer machine in OS-protected storage; Setu cloud does not need direct access to the customer's local network.
+- **Updates:** signed agent builds with a controlled update mechanism; update availability is surfaced in the UI. Automated updates are a later enhancement.
+- **Observability:** the cloud tracks agent online/offline status, last seen time, protocol version, job latency and failure classes. The agent writes local logs for support diagnostics; a diagnostic bundle can be shared by the customer.
+
+### Why this design
+
+- Preserves the security boundary of the customer's network.
+- Supports customers without static IPs or public endpoints.
+- Keeps the cloud execution model uniform: local operations are still connector actions with the same retries, history and failure classification.
+
+### Open questions for P4
+
+- Best TallyPrime integration interface per release/edition and its performance and licensing constraints.
+- Long-polling versus persistent streaming channel; behaviour behind restrictive proxies.
+- Local queueing while offline; limits on buffered work.
+- Windows service packaging, installer experience and update mechanism.
+- Multi-company and multi-user Tally setups on a single machine.
+
+---
+
+## 9. Core data model direction (proposed)
+
+Illustrative entities, to be refined when persistence is implemented. None exist yet.
+
+| Entity | Purpose | Tenant-scoped |
+| --- | --- | --- |
+| Organisation | Tenant boundary and subscription owner. | — |
+| User / Membership | Identity and role within an organisation. | Membership yes |
+| Connection | An organisation's authorised link to an external application (metadata and status; secrets stored separately). | Yes |
+| Credential | Encrypted credential material for a connection or agent. | Yes |
+| Connector definition / version | Integration registry entries and capabilities. | No (global) |
+| Workflow / Workflow version | Org-owned workflow and immutable published versions. | Yes |
+| Trigger | Registered trigger configuration and cursor/secret state for a workflow version. | Yes |
+| Execution | One run of a workflow version, with status and idempotency key. | Yes |
+| Step run / attempt | Per-step state, attempt history, classified errors. | Yes |
+| Dead-letter record | Failed execution parked for manual recovery. | Yes |
+| Outbox / job | Reliable hand-off from database transaction to background processing. | Yes |
+| Audit event | Who changed or accessed what, and when. | Yes |
+
+---
+
+## 10. Architecture decisions pending
+
+These will be recorded as short decision records when resolved in the relevant phase:
+
+- **P1:** database schema and migration tooling; session/API authentication mechanism; password hashing; whether to adopt PostgreSQL RLS from the start; credential encryption key management choice (cloud KMS vs. self-managed key).
+- **P2:** connector contract shape; OAuth callback and token lifecycle implementation; handling of arbitrary versus templated Excel workbook structures.
+- **P3:** queue library and Redis data structures; workflow definition schema and mapping expression model; concurrency and rate-limit policy defaults.
+- **P4:** agent transport protocol and enrolment mechanism; TallyPrime interface; Windows packaging.
+- **Cross-cutting:** OpenTelemetry exporter backend and metrics stack; deployment target and environment topology; backup and disaster-recovery targets.

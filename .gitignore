@@ -1,0 +1,28 @@
+# Binaries and build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+
+# Coverage output
+coverage.out
+coverage.html
+
+# Environment files and secrets (never commit real credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Frontend (web/, not initialised yet)
+web/node_modules/
+web/.next/
+web/out/
+
+# Editors and local tooling
+.DS_Store
+.idea/
+.vscode/
+*.swp

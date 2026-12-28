@@ -62,6 +62,8 @@ func resetTestSchema(rawURL string) error {
 			setu_rollback_canary,
 			setu_migration_probe,
 			setu_tenant_probe,
+			email_verification_tokens,
+			user_sessions,
 			organisation_memberships,
 			organisations,
 			users,
@@ -174,7 +176,7 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
+	assertMigrationVersion(t, m, 3, false)
 
 	if err := m.Up(); !errors.Is(err, migrate.ErrNoChange) {
 		t.Errorf("second Up() error = %v, want migrate.ErrNoChange", err)
@@ -183,10 +185,15 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("Steps(-1) error = %v", err)
 	}
-	assertMigrationVersion(t, m, 1, false)
+	assertMigrationVersion(t, m, 2, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("second Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 1, false)
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("third Steps(-1) error = %v", err)
 	}
 	v, dirty, err := m.Version()
 	if !errors.Is(err, migrate.ErrNilVersion) {

@@ -43,7 +43,7 @@ func migratedTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 		closeMigrator(t, m)
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
+	assertMigrationVersion(t, m, 3, false)
 	closeMigrator(t, m)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -145,7 +145,7 @@ func countRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, sql string
 	return n
 }
 
-func TestMigration000002SchemaIntegration(t *testing.T) {
+func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	rawURL := testDatabaseURL(t)
 	if err := resetTestSchema(rawURL); err != nil {
 		t.Fatalf("reset test schema: %v", err)
@@ -165,7 +165,7 @@ func TestMigration000002SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
+	assertMigrationVersion(t, m, 3, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -175,15 +175,26 @@ func TestMigration000002SchemaIntegration(t *testing.T) {
 	}
 	defer pool.Close()
 
-	assertRequiredSchema(t, ctx, pool)
+	assert000002Schema(t, ctx, pool)
+	assert000003Schema(t, ctx, pool)
+
+	// Rolling back 000003 must leave 000002 intact and remove only the
+	// authentication objects.
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 2, false)
+	assert000003ObjectsAbsent(t, ctx, pool)
+	assert000002Schema(t, ctx, pool)
 
 	// Rolling back 000002 must leave the baseline version in place and remove
 	// only the objects introduced by 000002.
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("Steps(-1) error = %v", err)
+		t.Fatalf("second Steps(-1) error = %v", err)
 	}
 	assertMigrationVersion(t, m, 1, false)
 	assert000002ObjectsAbsent(t, ctx, pool)
+	assert000003ObjectsAbsent(t, ctx, pool)
 	var version int
 	var dirty bool
 	if err := pool.QueryRow(ctx, "SELECT version, dirty FROM schema_migrations").Scan(&version, &dirty); err != nil {
@@ -193,31 +204,84 @@ func TestMigration000002SchemaIntegration(t *testing.T) {
 		t.Errorf("schema_migrations = (%d, %v), want (1, false)", version, dirty)
 	}
 
-	// Reapplying 000002 on top of the baseline must succeed and restore all
-	// schema objects.
+	// Reapplying 000002 and 000003 on top of the baseline must succeed and
+	// restore all schema objects.
 	if err := m.Up(); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
-	assertRequiredSchema(t, ctx, pool)
+	assertMigrationVersion(t, m, 3, false)
+	assert000002Schema(t, ctx, pool)
+	assert000003Schema(t, ctx, pool)
 
 	// Full rollback to no version and reapply from scratch also succeeds.
-	if err := m.Steps(-2); err != nil {
-		t.Fatalf("Steps(-2) error = %v", err)
+	if err := m.Steps(-3); err != nil {
+		t.Fatalf("Steps(-3) error = %v", err)
 	}
 	if v, dirty, err := m.Version(); !errors.Is(err, migrate.ErrNilVersion) {
 		t.Errorf("Version() after full down = (%d, %v, %v), want migrate.ErrNilVersion", v, dirty, err)
 	}
 	assert000002ObjectsAbsent(t, ctx, pool)
+	assert000003ObjectsAbsent(t, ctx, pool)
 
 	if err := m.Up(); err != nil {
 		t.Fatalf("third Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
-	assertRequiredSchema(t, ctx, pool)
+	assertMigrationVersion(t, m, 3, false)
+	assert000002Schema(t, ctx, pool)
+	assert000003Schema(t, ctx, pool)
 }
 
-func assertRequiredSchema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+func TestMigration000003SchemaIntegration(t *testing.T) {
+	rawURL := testDatabaseURL(t)
+	if err := resetTestSchema(rawURL); err != nil {
+		t.Fatalf("reset test schema: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := resetTestSchema(rawURL); err != nil {
+			t.Errorf("clean up test schema: %v", err)
+		}
+	})
+
+	m, err := NewMigrator(testConfig(rawURL), testMigrationsPath)
+	if err != nil {
+		t.Fatalf("NewMigrator() error = %v", err)
+	}
+	defer closeMigrator(t, m)
+	if err := m.Up(); err != nil {
+		t.Fatalf("Up() error = %v", err)
+	}
+	assertMigrationVersion(t, m, 3, false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool, err := New(ctx, testConfig(rawURL))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer pool.Close()
+	assert000003Schema(t, ctx, pool)
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 2, false)
+	assert000003ObjectsAbsent(t, ctx, pool)
+	var usersExists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.users') IS NOT NULL").Scan(&usersExists); err != nil {
+		t.Fatalf("check users after rolling back 000003: %v", err)
+	}
+	if !usersExists {
+		t.Error("rolling back 000003 removed 000002 table public.users")
+	}
+
+	if err := m.Up(); err != nil {
+		t.Fatalf("reapply Up() error = %v", err)
+	}
+	assertMigrationVersion(t, m, 3, false)
+	assert000003Schema(t, ctx, pool)
+}
+
+func assert000002Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 
 	requiredColumns := map[string][]string{
@@ -531,6 +595,215 @@ func assert000002ObjectsAbsent(t *testing.T, ctx context.Context, pool *pgxpool.
 	}
 	if !baseExists {
 		t.Error("schema_migrations table is missing after rolling back 000002")
+	}
+}
+
+func assert000003Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	requiredColumns := map[string][]string{
+		"user_sessions": {
+			"id", "user_id", "token_hash", "csrf_token_hash",
+			"created_at", "expires_at", "last_used_at", "revoked_at",
+		},
+		"email_verification_tokens": {
+			"id", "user_id", "token_hash", "created_at", "expires_at", "consumed_at",
+		},
+	}
+	for table, want := range requiredColumns {
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", "public."+table).Scan(&exists); err != nil {
+			t.Fatalf("check table %s: %v", table, err)
+		}
+		if !exists {
+			t.Errorf("table public.%s is missing", table)
+			continue
+		}
+		rows, err := pool.Query(ctx, `
+			SELECT column_name
+			FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = $1
+		`, table)
+		if err != nil {
+			t.Fatalf("query columns for %s: %v", table, err)
+		}
+		got := map[string]bool{}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				t.Fatalf("scan column for %s: %v", table, err)
+			}
+			got[name] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("iterate columns for %s: %v", table, err)
+		}
+		rows.Close()
+		for _, col := range want {
+			if !got[col] {
+				t.Errorf("column %s.%s is missing", table, col)
+			}
+		}
+	}
+
+	requiredConstraints := map[string]string{
+		"user_sessions_pkey":                          "p",
+		"user_sessions_token_hash_key":                "u",
+		"user_sessions_user_id_fkey":                  "f",
+		"user_sessions_token_hash_check":              "c",
+		"user_sessions_csrf_token_hash_check":         "c",
+		"user_sessions_expiry_check":                  "c",
+		"user_sessions_last_used_at_check":            "c",
+		"user_sessions_revoked_at_check":              "c",
+		"email_verification_tokens_pkey":              "p",
+		"email_verification_tokens_token_hash_key":    "u",
+		"email_verification_tokens_user_id_fkey":      "f",
+		"email_verification_tokens_token_hash_check":  "c",
+		"email_verification_tokens_expiry_check":      "c",
+		"email_verification_tokens_consumed_at_check": "c",
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT c.conname, c.contype::text, COALESCE(c.confdeltype::text, ''),
+		       COALESCE(c.confrelid::regclass::text, '')
+		FROM pg_constraint c
+		JOIN pg_namespace n ON n.oid = c.connamespace
+		WHERE n.nspname = 'public'
+		  AND c.conrelid::regclass::text IN ('user_sessions', 'email_verification_tokens')
+	`)
+	if err != nil {
+		t.Fatalf("query auth constraints: %v", err)
+	}
+	type constraintInfo struct {
+		kind     string
+		delType  string
+		refTable string
+	}
+	constraints := map[string]constraintInfo{}
+	for rows.Next() {
+		var name string
+		var info constraintInfo
+		if err := rows.Scan(&name, &info.kind, &info.delType, &info.refTable); err != nil {
+			rows.Close()
+			t.Fatalf("scan auth constraint: %v", err)
+		}
+		constraints[name] = info
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate auth constraints: %v", err)
+	}
+	rows.Close()
+	for name, kind := range requiredConstraints {
+		info, ok := constraints[name]
+		if !ok {
+			t.Errorf("constraint %s is missing", name)
+			continue
+		}
+		if info.kind != kind {
+			t.Errorf("constraint %s type = %q, want %q", name, info.kind, kind)
+		}
+	}
+	wantFKs := map[string]string{
+		"user_sessions_user_id_fkey":             "users",
+		"email_verification_tokens_user_id_fkey": "users",
+	}
+	for name, wantRef := range wantFKs {
+		info, ok := constraints[name]
+		if !ok {
+			continue
+		}
+		if info.refTable != wantRef {
+			t.Errorf("foreign key %s references %q, want %q", name, info.refTable, wantRef)
+		}
+		if info.delType != "r" {
+			t.Errorf("foreign key %s delete action = %q, want %q (RESTRICT)", name, info.delType, "r")
+		}
+	}
+
+	requiredIndexes := map[string]struct {
+		unique   bool
+		contains []string
+	}{
+		"user_sessions_token_hash_key": {
+			unique:   true,
+			contains: []string{"(token_hash)"},
+		},
+		"user_sessions_user_id_active_idx": {
+			contains: []string{"(user_id)", "WHERE", "revoked_at IS NULL"},
+		},
+		"email_verification_tokens_token_hash_key": {
+			unique:   true,
+			contains: []string{"(token_hash)"},
+		},
+		"email_verification_tokens_user_id_idx": {
+			contains: []string{"(user_id)"},
+		},
+		"email_verification_tokens_one_unconsumed_per_user_idx": {
+			unique:   true,
+			contains: []string{"(user_id)", "WHERE", "consumed_at IS NULL"},
+		},
+	}
+	rows, err = pool.Query(ctx, `
+		SELECT indexname, indexdef
+		FROM pg_indexes
+		WHERE schemaname = 'public'
+		  AND tablename IN ('user_sessions', 'email_verification_tokens')
+	`)
+	if err != nil {
+		t.Fatalf("query auth indexes: %v", err)
+	}
+	indexes := map[string]string{}
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			rows.Close()
+			t.Fatalf("scan auth index: %v", err)
+		}
+		indexes[name] = def
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate auth indexes: %v", err)
+	}
+	rows.Close()
+	for name, want := range requiredIndexes {
+		def, ok := indexes[name]
+		if !ok {
+			t.Errorf("index %s is missing", name)
+			continue
+		}
+		if want.unique && !strings.HasPrefix(def, "CREATE UNIQUE INDEX") {
+			t.Errorf("index %s definition = %q, want unique index", name, def)
+		}
+		for _, sub := range want.contains {
+			if !strings.Contains(def, sub) {
+				t.Errorf("index %s definition = %q, want substring %q", name, def, sub)
+			}
+		}
+	}
+}
+
+func assert000003ObjectsAbsent(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	objects := []string{
+		"public.user_sessions",
+		"public.email_verification_tokens",
+		"public.user_sessions_user_id_active_idx",
+		"public.email_verification_tokens_user_id_idx",
+		"public.email_verification_tokens_one_unconsumed_per_user_idx",
+		"public.user_sessions_token_hash_key",
+		"public.email_verification_tokens_token_hash_key",
+	}
+	for _, object := range objects {
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", object).Scan(&exists); err != nil {
+			t.Fatalf("check %s: %v", object, err)
+		}
+		if exists {
+			t.Errorf("%s still exists after rolling back 000003", object)
+		}
 	}
 }
 

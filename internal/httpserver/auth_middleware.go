@@ -20,7 +20,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 				s.writeJSON(w, r, http.StatusUnauthorized, errorResponse{Error: "authentication required"})
 				return
 			}
-			s.handleAuthInternalError(w, r, "authenticate", err)
+			s.handleInternalError(w, r, "authenticate", err)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
@@ -49,7 +49,7 @@ func (s *Server) requireCSRF(next http.Handler) http.Handler {
 				s.writeJSON(w, r, http.StatusForbidden, errorResponse{Error: "invalid csrf token"})
 				return
 			}
-			s.handleAuthInternalError(w, r, "validate_csrf", err)
+			s.handleInternalError(w, r, "validate_csrf", err)
 			return
 		}
 		next.ServeHTTP(w, r)

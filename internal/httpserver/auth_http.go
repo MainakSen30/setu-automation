@@ -94,7 +94,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req registerRequest
-	if status, message := decodeAuthJSON(w, r, &req); status != 0 {
+	if status, message := decodeJSON(w, r, &req); status != 0 {
 		s.writeJSON(w, r, status, errorResponse{Error: message})
 		return
 	}
@@ -114,7 +114,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, auth.ErrPasswordHashingBusy):
 			s.writeJSON(w, r, http.StatusServiceUnavailable, errorResponse{Error: "authentication temporarily unavailable"})
 		default:
-			s.handleAuthInternalError(w, r, "register", err)
+			s.handleInternalError(w, r, "register", err)
 		}
 		return
 	}
@@ -128,7 +128,7 @@ func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req verifyEmailRequest
-	if status, message := decodeAuthJSON(w, r, &req); status != 0 {
+	if status, message := decodeJSON(w, r, &req); status != 0 {
 		s.writeJSON(w, r, status, errorResponse{Error: message})
 		return
 	}
@@ -138,7 +138,7 @@ func (s *Server) handleVerifyEmail(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, auth.ErrInvalidVerificationToken):
 			s.writeJSON(w, r, http.StatusBadRequest, errorResponse{Error: "invalid or expired verification token"})
 		default:
-			s.handleAuthInternalError(w, r, "verify_email", err)
+			s.handleInternalError(w, r, "verify_email", err)
 		}
 		return
 	}
@@ -150,7 +150,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req loginRequest
-	if status, message := decodeAuthJSON(w, r, &req); status != 0 {
+	if status, message := decodeJSON(w, r, &req); status != 0 {
 		s.writeJSON(w, r, status, errorResponse{Error: message})
 		return
 	}
@@ -176,7 +176,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, auth.ErrPasswordHashingBusy):
 			s.writeJSON(w, r, http.StatusServiceUnavailable, errorResponse{Error: "authentication temporarily unavailable"})
 		default:
-			s.handleAuthInternalError(w, r, "login", err)
+			s.handleInternalError(w, r, "login", err)
 		}
 		return
 	}
@@ -200,7 +200,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.auth.Logout(r.Context(), principal.SessionID); err != nil {
-		s.handleAuthInternalError(w, r, "logout", err)
+		s.handleInternalError(w, r, "logout", err)
 		return
 	}
 	s.clearSessionCookies(w)
@@ -265,7 +265,7 @@ func (s *Server) clearSessionCookies(w http.ResponseWriter) {
 	}
 }
 
-func decodeAuthJSON(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) (int, string) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		return http.StatusUnsupportedMediaType, "content type must be application/json"
@@ -311,7 +311,7 @@ func (s *Server) allowRateLimited(w http.ResponseWriter, r *http.Request, limite
 	return false
 }
 
-func (s *Server) handleAuthInternalError(w http.ResponseWriter, r *http.Request, operation string, err error) {
+func (s *Server) handleInternalError(w http.ResponseWriter, r *http.Request, operation string, err error) {
 	s.log.Error("auth request failed",
 		"request_id", middleware.GetReqID(r.Context()),
 		"operation", operation,

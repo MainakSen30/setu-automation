@@ -37,8 +37,9 @@ type errorResponse struct {
 
 // Dependencies are the application services wired into the HTTP server.
 type Dependencies struct {
-	Auth       AuthService
-	AuthConfig auth.Config
+	Auth          AuthService
+	Organisations OrganisationService
+	AuthConfig    auth.Config
 }
 
 // Server wraps the HTTP server, its router and logger.
@@ -47,6 +48,7 @@ type Server struct {
 	log  *slog.Logger
 
 	auth              AuthService
+	organisations     OrganisationService
 	authCfg           auth.Config
 	registerIPLimiter *auth.RateLimiter
 	verifyIPLimiter   *auth.RateLimiter
@@ -59,6 +61,7 @@ func New(cfg config.Config, log *slog.Logger, deps Dependencies) *Server {
 	s := &Server{
 		log:               log,
 		auth:              deps.Auth,
+		organisations:     deps.Organisations,
 		authCfg:           deps.AuthConfig,
 		registerIPLimiter: auth.NewRateLimiter(authRegisterIPLimit, authRegisterWindow),
 		verifyIPLimiter:   auth.NewRateLimiter(authVerifyIPLimit, authVerifyWindow),
@@ -134,6 +137,9 @@ func (s *Server) routes() http.Handler {
 		r.With(s.requireAuth).Get("/me", s.handleMe)
 		r.With(s.requireAuth, s.requireCSRF).Post("/logout", s.handleLogout)
 	})
+	r.With(s.noStore, s.requireAuth, s.requireCSRF).Post("/api/v1/organisations", s.handleCreateOrganisation)
+	r.With(s.noStore, s.requireAuth).Get("/api/v1/organisations", s.handleListOrganisations)
+	r.With(s.noStore, s.requireAuth, s.requireOrganisationContext).Get("/api/v1/organisations/current", s.handleCurrentOrganisation)
 	return r
 }
 

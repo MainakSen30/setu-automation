@@ -12,6 +12,7 @@ import (
 	"example.com/setu/internal/auth"
 	"example.com/setu/internal/config"
 	"example.com/setu/internal/httpserver"
+	"example.com/setu/internal/organisation"
 	"example.com/setu/internal/platform"
 	"example.com/setu/internal/platform/database"
 )
@@ -55,10 +56,15 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("configure authentication: %w", err)
 	}
+	organisationService, err := organisation.NewService(pool)
+	if err != nil {
+		return fmt.Errorf("configure organisations: %w", err)
+	}
 
 	srv := httpserver.New(cfg, logger, httpserver.Dependencies{
-		Auth:       authService,
-		AuthConfig: authCfg,
+		Auth:          authService,
+		Organisations: organisationService,
+		AuthConfig:    authCfg,
 	})
 	if err := srv.Run(ctx); err != nil {
 		return fmt.Errorf("http server: %w", err)

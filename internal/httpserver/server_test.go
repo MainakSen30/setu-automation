@@ -11,7 +11,7 @@ import (
 )
 
 func newTestHandler() http.Handler {
-	return New(config.Config{HTTPAddr: ":0"}, slog.New(slog.DiscardHandler)).Handler()
+	return New(config.Config{HTTPAddr: ":0"}, slog.New(slog.DiscardHandler), Dependencies{}).Handler()
 }
 
 func TestHealth(t *testing.T) {

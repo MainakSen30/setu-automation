@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"example.com/setu/internal/auth"
 	"example.com/setu/internal/config"
 )
 
@@ -34,15 +35,36 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
+// Dependencies are the application services wired into the HTTP server.
+type Dependencies struct {
+	Auth       AuthService
+	AuthConfig auth.Config
+}
+
 // Server wraps the HTTP server, its router and logger.
 type Server struct {
 	http *http.Server
 	log  *slog.Logger
+
+	auth              AuthService
+	authCfg           auth.Config
+	registerIPLimiter *auth.RateLimiter
+	verifyIPLimiter   *auth.RateLimiter
+	loginIPLimiter    *auth.RateLimiter
+	loginEmailLimiter *auth.RateLimiter
 }
 
-// New builds an API server for the given configuration.
-func New(cfg config.Config, log *slog.Logger) *Server {
-	s := &Server{log: log}
+// New builds an API server for the given configuration and dependencies.
+func New(cfg config.Config, log *slog.Logger, deps Dependencies) *Server {
+	s := &Server{
+		log:               log,
+		auth:              deps.Auth,
+		authCfg:           deps.AuthConfig,
+		registerIPLimiter: auth.NewRateLimiter(authRegisterIPLimit, authRegisterWindow),
+		verifyIPLimiter:   auth.NewRateLimiter(authVerifyIPLimit, authVerifyWindow),
+		loginIPLimiter:    auth.NewRateLimiter(authLoginIPLimit, authLoginIPWindow),
+		loginEmailLimiter: auth.NewRateLimiter(authLoginEmailLimit, authLoginIPWindow),
+	}
 	s.http = &http.Server{
 		Addr:              cfg.HTTPAddr,
 		Handler:           s.routes(),
@@ -104,6 +126,14 @@ func (s *Server) routes() http.Handler {
 	})
 
 	r.Get("/health", s.handleHealth)
+	r.Route("/api/v1/auth", func(r chi.Router) {
+		r.Use(s.noStore)
+		r.Post("/register", s.handleRegister)
+		r.Post("/verify-email", s.handleVerifyEmail)
+		r.Post("/login", s.handleLogin)
+		r.With(s.requireAuth).Get("/me", s.handleMe)
+		r.With(s.requireAuth, s.requireCSRF).Post("/logout", s.handleLogout)
+	})
 	return r
 }
 

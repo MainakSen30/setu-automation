@@ -9,9 +9,11 @@ import (
 	"os/signal"
 	"syscall"
 
+	"example.com/setu/internal/auth"
 	"example.com/setu/internal/config"
 	"example.com/setu/internal/httpserver"
 	"example.com/setu/internal/platform"
+	"example.com/setu/internal/platform/database"
 )
 
 func main() {
@@ -27,11 +29,37 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	authCfg, err := auth.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load auth config: %w", err)
+	}
+	dbCfg, err := database.LoadConfig()
+	if err != nil {
+		return fmt.Errorf("load database config: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := httpserver.New(cfg, logger)
+	pool, err := database.New(ctx, dbCfg)
+	if err != nil {
+		return fmt.Errorf("connect database: %s", dbCfg.Redact(err.Error()))
+	}
+	defer pool.Close()
+
+	sender, err := auth.NewEmailSender(authCfg)
+	if err != nil {
+		return fmt.Errorf("configure email delivery: %w", err)
+	}
+	authService, err := auth.NewService(pool, authCfg, auth.NewPasswordHasher(), sender)
+	if err != nil {
+		return fmt.Errorf("configure authentication: %w", err)
+	}
+
+	srv := httpserver.New(cfg, logger, httpserver.Dependencies{
+		Auth:       authService,
+		AuthConfig: authCfg,
+	})
 	if err := srv.Run(ctx); err != nil {
 		return fmt.Errorf("http server: %w", err)
 	}

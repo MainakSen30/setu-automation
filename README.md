@@ -5,7 +5,7 @@
 Setu is an India-first Integration Platform as a Service (iPaaS) for small and medium-sized manufacturing businesses. It connects the business applications manufacturers already use and automates the repetitive operational workflows between them — without replacing existing software or requiring custom integration development.
 
 > **Project status: initial scaffolding and product discovery.**
-> Setu is **not** yet a production-ready integration platform. The implemented software in this repository is a minimal Go API process with a health endpoint, plus PostgreSQL connection-pool and migration tooling that is not yet wired into the API. Application schema, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
+> Setu is **not** yet a production-ready integration platform. The implemented software in this repository is a minimal Go API process with a health endpoint, PostgreSQL connection-pool and migration tooling that is not yet wired into the API, and the initial identity/organisation database schema (users, organisations and memberships) in migration `000002_identity_and_organisations`. Authentication, session management, tenant-scoped repositories, Row Level Security, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
 >
 > See [Project status](#project-status) for details.
 
@@ -74,8 +74,9 @@ The intended workflow for a Setu user:
 - PostgreSQL connection-pool configuration and construction (`internal/platform/database`, using `pgx/v5`): environment-driven settings, validation, defaults, ping on connect and clean pool closure. It is **not wired into the API lifecycle** yet.
 - Explicit versioned SQL migration runner (`cmd/migrate`, using `golang-migrate` v4) with `up`, `down`, `version` and `force` commands. Migrations never run on API startup.
 - Initial baseline migration (`migrations/000001_baseline`), intentionally creating no business tables.
+- Core identity and organisation schema (`migrations/000002_identity_and_organisations`): global `users`, `organisations` and organisation-scoped `organisation_memberships` with check constraints, indexes, restrictive foreign keys, composite tenant-key anchors and a deferred trigger that requires at least one active owner per organisation. There are no authentication endpoints, tenant repositories or API database wiring yet.
 - Local PostgreSQL development container (`compose.yaml`) and `.env.example` placeholder variables.
-- Unit tests for configuration, HTTP routing, database configuration and the migration CLI, plus opt-in integration tests against a disposable PostgreSQL test database.
+- Unit tests for configuration, HTTP routing, database configuration and the migration CLI, plus opt-in integration tests against a disposable PostgreSQL test database (including schema, constraint, ownership-invariant and tenant-composite-key checks).
 
 ### Planned capabilities (not implemented)
 
@@ -91,7 +92,8 @@ Everything in the table below is **planned only**. No code for these capabilitie
 | Background processing | Execute workflows and long-running connector work asynchronously via workers and a job queue. | Planned — not implemented |
 | Retry handling | Classify failures and retry transient errors with backoff; park unrecoverable runs for manual recovery. | Planned — not implemented |
 | Execution history | Per-organisation history of runs and steps with status, timing and sanitised error details. | Planned — not implemented |
-| Organisation and user management | Organisations, users, memberships and roles, with strict tenant isolation. | Planned — not implemented |
+| Authentication and sessions | Registration, login, password hashing, email verification and session management. | Planned — not implemented |
+| Organisation and user management | Organisation creation, invitations, organisation switching, role management and complete tenant isolation. | Schema foundation in migration `000002`; APIs, authentication and full isolation planned |
 
 ---
 
@@ -103,9 +105,9 @@ Everything in the table below is **planned only**. No code for these capabilitie
 | HTTP router | [Chi](https://github.com/go-chi/chi) v5 (`github.com/go-chi/chi/v5`) | **In use** |
 | Logging | Standard library `log/slog` (JSON handler) | **In use** |
 | Testing | Standard library `testing` and `net/http/httptest` | **In use** |
-| Database | PostgreSQL (local development pinned to 18) | **Foundation in use** — no application schema; not wired into the API |
+| Database | PostgreSQL 18 (required for native `uuidv7()`; local development pinned to 18) | **Foundation in use** — core identity/organisation schema in migration `000002`; not wired into the API; no authentication yet |
 | Database driver | [`pgx`](https://github.com/jackc/pgx) v5 (`github.com/jackc/pgx/v5`) | **In use** — pool foundation; API does not import it yet |
-| Database migrations | [`golang-migrate`](https://github.com/golang-migrate/migrate) v4 | **In use** — via `cmd/migrate` |
+| Database migrations | [`golang-migrate`](https://github.com/golang-migrate/migrate) v4 | **In use** — via `cmd/migrate` (baseline and identity/organisation schema) |
 | Job coordination and caching | Redis | Planned |
 | Background workers | Go workers (same module) | Planned |
 | Observability | OpenTelemetry, Prometheus | Planned |
@@ -127,7 +129,7 @@ Proposed separation of responsibilities:
 - **Background execution** — workers that pick up trigger events and workflow runs from a queue, execute steps through connectors, persist execution state, apply retries and record results.
 - **Platform** — configuration, structured logging, observability and shared process concerns.
 
-Today only a thin slice exists: a single API process with a health endpoint, configuration and structured logging, plus a PostgreSQL foundation (connection-pool configuration/construction and an explicit migration command) that is not yet wired into the API or backed by any application tables. Redis, connectors, workers and tenancy are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Today only a thin slice exists: a single API process with a health endpoint, configuration and structured logging, plus a PostgreSQL foundation (connection-pool configuration/construction, an explicit migration command and the initial identity/organisation schema) that is not yet wired into the API. The schema supports global users, organisations and organisation-scoped memberships, but authentication, tenant-scoped repositories, Row Level Security, Redis, connectors, workers and application workflows are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -147,12 +149,14 @@ setu/
 │       ├── logger.go            # Structured JSON logging
 │       └── database/            # PostgreSQL pool config/construction and migration wiring
 ├── migrations/
-│   ├── 000001_baseline.up.sql   # Baseline migration (no business tables)
-│   └── 000001_baseline.down.sql
+│   ├── 000001_baseline.up.sql   # Baseline migration (no schema objects)
+│   ├── 000001_baseline.down.sql
+│   ├── 000002_identity_and_organisations.up.sql   # users, organisations, memberships
+│   └── 000002_identity_and_organisations.down.sql
 ├── docs/
 │   ├── PRODUCT.md               # Product brief: problem, market, hypotheses, MVP scope, discovery questions
 │   ├── ARCHITECTURE.md          # Technical architecture proposal
-│   └── DATABASE.md              # PostgreSQL local setup, pool usage, migrations and tests
+│   └── DATABASE.md              # PostgreSQL setup, pool usage, migrations, schema and tests
 ├── web/
 │   └── README.md                # Frontend placeholder — Next.js app not initialised yet
 ├── .editorconfig                # Editor formatting conventions
@@ -236,7 +240,7 @@ SETU_TEST_DATABASE_URL='postgres://setu:replace-with-local-password@localhost:54
   go test -tags=integration ./...
 ```
 
-Integration tests are safe by design: they refuse URLs whose database name does not end in `_test`, only create and drop their own tables, and skip when `SETU_TEST_DATABASE_URL` is unset. Never point them at a shared or production database. See [docs/DATABASE.md](docs/DATABASE.md) for details.
+Integration tests are safe by design: they refuse URLs whose database name does not end in `_test`, only reset and drop the objects created by the tests (the migration state table, temporary probe tables and the three migrated core tables), and skip when `SETU_TEST_DATABASE_URL` is unset. Never point them at a shared or production database. They verify pool/migration behaviour plus schema constraints, integrity, multi-organisation membership, owner-invariant enforcement and tenant composite foreign keys. See [docs/DATABASE.md](docs/DATABASE.md) for details.
 
 ### Run Go vet
 
@@ -321,7 +325,7 @@ The API does not connect to PostgreSQL yet; the database is used by `cmd/migrate
    go run ./cmd/migrate down 1
    ```
 
-   `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
+   Applying migrations creates the core tables from migration `000002_identity_and_organisations`. The API still does not read or use them. `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
 
 Data lives in the named volume `setu_postgres_data` and survives container restarts:
 
@@ -356,7 +360,7 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 | Phase | Focus | Status |
 | --- | --- | --- |
 | **P0** | **Product discovery and validation.** Interview manufacturers in candidate segments; validate problem severity, workflows, buying process, willingness to pay and connector feasibility. Exit with an evidence-backed initial segment, workflow set and connector list. | In progress |
-| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL connection-pool foundation and versioned migrations are in place. Next: wire the pool into the API, organisation/user/membership model, authentication, credential encryption foundation, CI. | In progress (scaffold and PostgreSQL foundation complete) |
+| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL connection-pool foundation, versioned migrations and the core identity/organisation schema are in place. Next: authentication and session management, wire the pool into the API, credential encryption foundation, CI. | In progress (scaffold, PostgreSQL foundation and core identity/organisation schema complete) |
 | **P2** | **Initial application connectors.** Connector contract and registry, first cloud connectors (Excel, Zoho Inventory) with OAuth, connection testing and initial triggers/actions. | Not started |
 | **P3** | **Workflow execution engine.** Workflow definitions and versioning, trigger management, field mapping, background workers, retries, failure classification, dead-letter handling, execution history and manual recovery. | Not started |
 | **P4** | **Local Tally connector.** Go local connector agent with outbound secure connection, TallyPrime integration, enrolment and revocation, and an end-to-end Tally workflow. | Not started |
@@ -373,9 +377,9 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 
 - No application integrations exist.
 - No workflow execution, background processing, retries or execution history exist.
-- PostgreSQL connection-pool and migration tooling exists, but it is not wired into the API and no application tables, authentication, multi-tenancy, Redis or frontend exist.
+- PostgreSQL connection-pool and migration tooling exists, and migration `000002` creates the core `users`, `organisations` and `organisation_memberships` tables with integrity constraints and an active-owner invariant. The API is not wired to PostgreSQL; authentication, sessions, tenant-scoped repositories, Row Level Security, business-domain tables, Redis and frontend do not exist, so multi-tenancy is a schema foundation rather than complete enforcement.
 - The market segments, ideal customer profile, workflows, MVP scope and connector choices in `docs/PRODUCT.md` are hypotheses awaiting validation.
-- The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation and PostgreSQL tooling are implemented.
+- The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation, PostgreSQL tooling and the core identity/organisation schema are implemented.
 
 ---
 
@@ -383,5 +387,5 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 
 - [docs/PRODUCT.md](docs/PRODUCT.md) — product brief, customer hypotheses, MVP scope and discovery questions.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — proposed technical architecture, multi-tenancy, execution reliability, security and local connector design.
-- [docs/DATABASE.md](docs/DATABASE.md) — PostgreSQL local setup, configuration, pool usage, migrations, tests and troubleshooting.
+- [docs/DATABASE.md](docs/DATABASE.md) — PostgreSQL local setup, configuration, pool usage, migrations, core schema, tests and troubleshooting.
 - [web/README.md](web/README.md) — frontend placeholder and planned scope.

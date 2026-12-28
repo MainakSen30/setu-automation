@@ -1,6 +1,6 @@
 # Setu — Architecture Proposal
 
-**Status:** Proposal for the initial engineering foundation. Only the minimal Go API scaffold and PostgreSQL foundation described in [Current state](#2-current-state-implemented) exist today; the API is not yet connected to PostgreSQL. Everything else in this document is a proposed design, not implemented software.
+**Status:** Proposal for the initial engineering foundation. Only the minimal Go API scaffold, the PostgreSQL foundation and the core identity/organisation database schema described in [Current state](#2-current-state-implemented) exist today; the API is not yet connected to PostgreSQL and authentication is not implemented. Everything else in this document is a proposed design, not implemented software.
 
 **Related documents:** [README.md](../README.md) · [docs/PRODUCT.md](PRODUCT.md)
 
@@ -35,10 +35,10 @@ The repository currently contains a minimal, runnable Go API:
 | Platform | `internal/platform` | Structured JSON logger built on `log/slog`. |
 | Database foundation | `internal/platform/database` | Environment-driven PostgreSQL config and validation (`SETU_DATABASE_URL`, pool size and connection lifetime; credentials redacted from errors), `pgxpool` construction with ping-on-connect and clean `Close`, and migrator wiring. |
 | Migration CLI | `cmd/migrate` | Explicit `up [N]`, `down N`, `version` and `force VERSION` commands using golang-migrate. Never run on API startup. |
-| Migrations | `migrations/` | Versioned `.up.sql` / `.down.sql` files. Baseline `000001_baseline` intentionally creates no schema objects. |
+| Migrations | `migrations/` | Versioned `.up.sql` / `.down.sql` files. Baseline `000001_baseline` intentionally creates no schema objects. `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships` with constraints, indexes, restrictive foreign keys and owner-invariant triggers. |
 | Local database | `compose.yaml`, `.env.example` | PostgreSQL 18 container with a named data volume and placeholder credentials for local development only. |
 
-Explicitly **not present**: application schema/tables (organisations, users, memberships, credentials, workflows, executions), database wiring in the API, Redis, queues, authentication, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
+Explicitly **not present**: authentication, sessions, registration/login/invitation endpoints, tenant-scoped repositories or application services, Row Level Security policies, database wiring in the API, business-domain tables (connections, credentials, workflows, triggers, executions, outbox, audit), Redis, queues, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
 
 The current request path is unchanged and works with no database configured:
 
@@ -52,6 +52,15 @@ The database path is separate from the API process:
 cmd/migrate → internal/platform/database (config + migrator) → PostgreSQL
 future API/worker → internal/platform/database (config + pool) → PostgreSQL   (not implemented)
 ```
+
+**Core identity and organisation schema (implemented in migration `000002_identity_and_organisations`):**
+
+- **Global identity — `users`.** A user account is global and is not tied to a single organisation. Emails are stored as supplied (case preserved) with a case-insensitive unique index on `lower(email)`, alongside basic shape/length checks. `password_hash` is nullable and reserved for P1.1c; no passwords, sessions or tokens are handled yet.
+- **Tenant boundary — `organisations`.** Each organisation is a business/customer account. Names are not required to be unique; slugs are unique and restricted to canonical lowercase hyphenated form. Statuses are `active`, `suspended` and `disabled`.
+- **Organisation-scoped access — `organisation_memberships`.** Links a global user to an organisation with an organisation-specific `role` (`owner`, `admin`, `member`) and `status` (`active`, `invited`, `suspended`). `UNIQUE (organisation_id, user_id)` guarantees one membership per organisation/user pair while allowing one user to belong to many organisations with different roles.
+- **Ownership invariant.** Deferred constraint triggers require every organisation to have at least one membership with `role = 'owner'` and `status = 'active'` at transaction commit. Organisation creation and its first active owner must be in the same transaction; concurrent removal of the last owners is serialised by locking the organisation row.
+- **Tenant isolation anchor.** `organisation_memberships` has `UNIQUE (organisation_id, id)` so future tenant-owned tables can reference a parent row with composite foreign keys such as `(organisation_id, membership_id) REFERENCES organisation_memberships (organisation_id, id)`.
+- **Delete behaviour.** Foreign keys use `ON DELETE RESTRICT`; deleting a global user or an organisation never cascades. No RLS policies, tenant-scoped repositories, application APIs, authentication or tenant-owned business tables exist yet. See [docs/DATABASE.md](DATABASE.md) for the full schema, guarantees and limitations.
 
 ---
 
@@ -155,10 +164,19 @@ internal/
 
 ### 4.4 Organisation and tenancy management
 
-- An **organisation** is the tenant boundary. Users belong to one or more organisations through memberships with roles (for example owner, admin, member).
+- An **organisation** is the tenant boundary. Users are global identities that belong to one or more organisations through memberships with organisation-scoped roles.
 - Organisation context is derived from the authenticated session or API credential — never from a client-supplied organisation ID alone.
 - Membership and role checks happen before any domain operation.
 - Tenant lifecycle (creation, suspension, deletion) and data export/deletion are explicit operations.
+
+**Today (schema foundation implemented in migration `000002_identity_and_organisations`):**
+
+- `users` holds global identities; there is no single `organisation_id` on a user.
+- `organisations` holds tenants. `name` is not globally unique; `slug` is unique and validated as lowercase ASCII with single hyphens.
+- `organisation_memberships` connects users to organisations with `role` in `owner`, `admin`, `member` and `status` in `active`, `invited`, `suspended`. `UNIQUE (organisation_id, user_id)` enforces one membership per user per organisation; one user can hold different roles in different organisations.
+- A deferred constraint trigger enforces at least one active owner per organisation at transaction commit, with row locking to serialise concurrent last-owner changes. Tests verify creation, transfer, rejection and concurrent demotion cases.
+- `UNIQUE (organisation_id, id)` provides a composite tenant anchor for future tenant-owned tables; foreign keys use `ON DELETE RESTRICT`.
+- Authentication, organisation creation/invitation APIs, role-aware authorisation checks, repositories and a full permissions engine are **not implemented**.
 
 ### 4.5 Integration registry
 
@@ -227,7 +245,7 @@ Execution concurrency is bounded per organisation and per connector so one tenan
 
 ### 4.12 PostgreSQL
 
-- **System of record (planned):** organisations, users, memberships, connections (metadata), workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries. No application tables exist yet.
+- **System of record:** core identity and organisation tables (`users`, `organisations`, `organisation_memberships`) are implemented in migration `000002_identity_and_organisations`. Still planned: connections (metadata), credentials, workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries.
 - **Driver and pooling:** accessed with `pgx` (`pgx/v5`) using parameterised queries; no ORM.
   - **Implemented foundation (`internal/platform/database`):** environment-driven config with validation and defaults (`SETU_DATABASE_URL`; `SETU_DATABASE_MAX_CONNS` default 10; `SETU_DATABASE_MIN_CONNS` default 0, not greater than max; `SETU_DATABASE_MAX_CONN_LIFETIME` default 1h, greater than zero). `database.New(ctx, cfg)` validates configuration, builds a `pgxpool` with the configured limits, applies a 5-second default connect timeout when the URL does not specify one, pings to verify connectivity, and closes the pool if construction or ping fails. The caller owns the pool and closes it with `Close()`. Errors returned from configuration, construction and the migration CLI redact the URL and any embedded password.
   - **Connection lifecycle:** the pool is intended to be long-lived per process and closed during graceful shutdown. The API does not construct a pool yet: it starts, serves `GET /health` and shuts down without any database configuration. Wiring the pool into the API and adding a readiness check are planned.
@@ -235,8 +253,10 @@ Execution concurrency is bounded per organisation and per connector so one tenan
   - Versioned SQL files live in `migrations/` as `NNNNNN_name.up.sql` and `NNNNNN_name.down.sql`, applied with `github.com/golang-migrate/migrate/v4` (file source, `pgx/v5` database driver) through `cmd/migrate`. golang-migrate records the version and dirty flag in the `schema_migrations` table in the target database.
   - Commands: `up [N]`, `down N`, `version`, `force VERSION` (recovery only), with `-path DIR` defaulting to `migrations`. Migration credentials come from `SETU_DATABASE_URL`.
   - Migrations are **explicit**: neither the API nor any other process applies migrations automatically at startup. Every migration must have a working down migration. A failed migration leaves the version marked dirty; fix the cause, then use `force` to restore the last good version.
-  - `000001_baseline` intentionally creates no schema objects. Identity, tenancy and domain schema are deferred until those designs are settled, so the pipeline is exercised without committing to premature tables.
-- **Future tenant isolation (planned):** every tenant-owned table includes `organisation_id NOT NULL`, references to tenant rows are validated against the same organisation, and appropriate composite indexes are added. PostgreSQL row-level security will be evaluated as an additional safety net (decision pending in P1).
+  - `000001_baseline` intentionally creates no schema objects, so the pipeline is exercised without committing to premature tables.
+  - `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships` using PostgreSQL 18 native `uuidv7()` primary keys (no extension or Go UUID package). It adds check constraints for allowed status/role values, non-blank names, canonical slugs, email shape and timestamp consistency; a unique index on `lower(email)` for case-insensitive email uniqueness while preserving the stored email; organisation slug uniqueness; membership uniqueness on `(organisation_id, user_id)`; composite uniqueness on `(organisation_id, id)`; indexes for user membership lookups and active-owner checks; `ON DELETE RESTRICT` foreign keys; and deferred constraint triggers enforcing at least one active owner per organisation. The down migration drops only the objects introduced by `000002` (tables without `CASCADE`, then the trigger function).
+- **Tenant isolation (foundation implemented; enforcement layers planned):** `users` is global; access is scoped through `organisation_memberships` with organisation-scoped roles and statuses. Every future tenant-owned table must include `organisation_id uuid NOT NULL REFERENCES organisations (id)`, choose delete behaviour deliberately (`RESTRICT` or `NO ACTION` unless a documented decision says otherwise), and enforce cross-tenant references with composite foreign keys against parent `UNIQUE (organisation_id, id)` anchors. The first anchor, `organisation_memberships_organisation_id_id_key`, is verified by an integration test using a representative tenant-owned probe table. No tenant-owned business tables or tenant-scoped repositories exist yet, so tenant isolation is **not complete**.
+- **Row Level Security (decision deferred):** RLS is not enabled in `000002` because there is no authenticated session or tenant context yet; policies would either block legitimate access or give a false sense of enforcement. Expected future strategy: introduce least-privilege application, worker and migration database roles; set the organisation context per transaction (for example via a transaction-local setting); add `USING` and `WITH CHECK` policies on tenant-owned tables once the auth/session model exists; evaluate `FORCE ROW LEVEL SECURITY`. Revisit alongside P1.1c authentication and session management.
 - **Transactions (planned):** cover state changes that must be atomic (for example execution state + outbox insert).
 - **Operational requirements (planned for production):** automated backups with point-in-time recovery, encryption at rest, least-privilege database roles per process (application, worker, migration), connection pooling, and tested restore procedures. The local Compose container and placeholder credentials are for development only.
 
@@ -267,10 +287,10 @@ See [section 8](#8-local-connector-architecture-proposed). In summary: an outbou
 
 Proposed controls, applied together (defence in depth):
 
-1. **Tenant-scoped identity.** Every authenticated principal resolves to explicit memberships. The organisation context is set by authentication, and every query is scoped by `organisation_id` taken from that context.
-2. **Data model.** Every tenant-owned table carries `organisation_id NOT NULL` and references to other tenant rows use composite keys or are validated against the same organisation. Global tables (connector registry, reference data) are explicitly allow-listed.
-3. **Data access layer.** Repositories require an organisation-scoped handle; there is no unscoped query path for tenant data in application code. PostgreSQL row-level security (RLS) will be evaluated as an additional safety net; if adopted, the application role runs without bypass and the tenant setting is applied per transaction.
-4. **Authorisation.** Role checks (owner/admin/member) run before domain actions. Object access always re-checks that the object belongs to the caller's organisation, preventing cross-tenant access through guessed IDs.
+1. **Tenant-scoped identity (schema foundation implemented; authentication not implemented).** Every authenticated principal will resolve to explicit memberships. The organisation context is set by authentication, and every query is scoped by `organisation_id` taken from that context. Global `users` and organisation-scoped `organisation_memberships` tables exist; no authentication or session exists yet.
+2. **Data model (foundation implemented; child tables planned).** Implemented: global `users`, tenant `organisations`, and `organisation_memberships` with `UNIQUE (organisation_id, user_id)`, composite unique anchor `(organisation_id, id)`, `ON DELETE RESTRICT` foreign keys and the active-owner constraint trigger. Planned: every future tenant-owned table carries `organisation_id NOT NULL`, references to other tenant rows use composite foreign keys against parent `(organisation_id, id)` anchors or equivalent, and global tables (connector registry, reference data) are explicitly allow-listed.
+3. **Data access layer (planned).** Repositories will require an organisation-scoped handle; there is no unscoped query path for tenant data in application code. PostgreSQL row-level security is **not enabled yet** because there is no authentication context; it will be evaluated as an additional safety net with least-privilege roles and a transaction-local organisation setting, without relying on it as the only control.
+4. **Authorisation (planned).** Role checks (owner/admin/member) will run before domain actions. Object access will always re-check that the object belongs to the caller's organisation, preventing cross-tenant access through guessed IDs. The schema stores roles but implements no permissions engine or authorisation code.
 5. **Background work.** Jobs carry `organisation_id` and re-verify ownership of every referenced connection, credential and workflow before acting.
 6. **Credentials.** Encryption keys and records are scoped per tenant; decryption requests are authorised against organisation and connection.
 7. **Caches, queues and logs.** Cache keys and rate-limit buckets include the organisation; logs and traces tag `organisation_id`; metrics avoid high-cardinality tenant labels.
@@ -333,7 +353,7 @@ Security is a design constraint, not a later hardening phase.
 
 ### Tenant boundary enforcement
 
-See [Multi-tenancy](#5-multi-tenancy). Cross-tenant isolation is enforced at the data access layer, authorised at the domain layer and verified by dedicated tests.
+See [Multi-tenancy](#5-multi-tenancy). Current implementation is limited to schema foundations: global users, organisation-scoped memberships with unique `(organisation_id, user_id)`, the composite `(organisation_id, id)` anchor, restrictive foreign keys, the active-owner trigger, and integration tests verifying that composite foreign keys reject cross-organisation references. Authentication, tenant-scoped data access, domain authorisation checks, RLS policies and tenant-owned business tables do not exist yet, so cross-tenant isolation is **not complete**.
 
 ### Least privilege
 
@@ -394,24 +414,25 @@ TallyPrime is typically installed on a Windows machine inside the customer's off
 
 ---
 
-## 9. Core data model direction (proposed)
+## 9. Core data model direction
 
-Illustrative entities, to be refined when persistence is implemented. None exist yet; the baseline migration intentionally creates no tables.
+The core identity/organisation entities are implemented in migration `000002_identity_and_organisations`; all other entities are planned and must follow the tenant-scoping conventions in [section 4.12](#412-postgresql).
 
-| Entity | Purpose | Tenant-scoped |
-| --- | --- | --- |
-| Organisation | Tenant boundary and subscription owner. | — |
-| User / Membership | Identity and role within an organisation. | Membership yes |
-| Connection | An organisation's authorised link to an external application (metadata and status; secrets stored separately). | Yes |
-| Credential | Encrypted credential material for a connection or agent. | Yes |
-| Connector definition / version | Integration registry entries and capabilities. | No (global) |
-| Workflow / Workflow version | Org-owned workflow and immutable published versions. | Yes |
-| Trigger | Registered trigger configuration and cursor/secret state for a workflow version. | Yes |
-| Execution | One run of a workflow version, with status and idempotency key. | Yes |
-| Step run / attempt | Per-step state, attempt history, classified errors. | Yes |
-| Dead-letter record | Failed execution parked for manual recovery. | Yes |
-| Outbox / job | Reliable hand-off from database transaction to background processing. | Yes |
-| Audit event | Who changed or accessed what, and when. | Yes |
+| Entity | Purpose | Tenant-scoped | Status |
+| --- | --- | --- | --- |
+| User | Global user identity; one account can belong to multiple organisations. | No (global) | **Implemented** — `users` |
+| Organisation | Tenant boundary and subscription owner. | — | **Implemented** — `organisations` |
+| Organisation membership | Link between a user and an organisation with organisation-scoped role and status; ownership invariant enforced at commit. | Yes (the membership itself) | **Implemented** — `organisation_memberships` |
+| Connection | An organisation's authorised link to an external application (metadata and status; secrets stored separately). | Yes | Planned |
+| Credential | Encrypted credential material for a connection or agent. | Yes | Planned |
+| Connector definition / version | Integration registry entries and capabilities. | No (global) | Planned |
+| Workflow / Workflow version | Org-owned workflow and immutable published versions. | Yes | Planned |
+| Trigger | Registered trigger configuration and cursor/secret state for a workflow version. | Yes | Planned |
+| Execution | One run of a workflow version, with status and idempotency key. | Yes | Planned |
+| Step run / attempt | Per-step state, attempt history, classified errors. | Yes | Planned |
+| Dead-letter record | Failed execution parked for manual recovery. | Yes | Planned |
+| Outbox / job | Reliable hand-off from database transaction to background processing. | Yes | Planned |
+| Audit event | Who changed or accessed what, and when. | Yes | Planned |
 
 ---
 
@@ -419,8 +440,9 @@ Illustrative entities, to be refined when persistence is implemented. None exist
 
 These will be recorded as short decision records when resolved in the relevant phase:
 
-- **P1 (resolved):** migration tooling — `golang-migrate` v4 with the `pgx/v5` database driver and file source, wrapped by `cmd/migrate`; SQL migrations live in `migrations/`.
-- **P1 (pending):** application database schema and identity/tenancy model; when and how the API wires the connection pool and readiness check; session/API authentication mechanism; password hashing; whether to adopt PostgreSQL RLS from the start; credential encryption key management choice (cloud KMS vs. self-managed key).
+- **P1.1a (resolved):** PostgreSQL foundation and migration tooling — `golang-migrate` v4 with the `pgx/v5` database driver and file source, wrapped by `cmd/migrate`; SQL migrations live in `migrations/`; local PostgreSQL 18 via Compose.
+- **P1.1b (resolved):** identity and tenancy schema foundation — global `users`; `organisations`; organisation-scoped `organisation_memberships` with roles `owner`/`admin`/`member` and statuses `active`/`invited`/`suspended`; PostgreSQL 18 native `uuidv7()` primary keys (no extension or Go UUID package); case-preserved email with case-insensitive uniqueness on `lower(email)`; canonical lowercase unique organisation slugs; composite unique anchor `(organisation_id, id)` on memberships for future tenant-scoped foreign keys; `ON DELETE RESTRICT` foreign keys; deferred constraint triggers enforcing at least one active owner per organisation. RLS was deliberately deferred until an authentication/tenant context exists. Authentication, tenant-scoped repositories, RLS policies and full multi-tenancy are **not implemented**.
+- **P1 (pending):** when and how the API wires the connection pool and readiness check; session/API authentication mechanism; password hashing; RLS adoption, database roles and policy design; organisation creation/invitation/role-management services; credential encryption key management choice (cloud KMS vs. self-managed key).
 - **P2:** connector contract shape; OAuth callback and token lifecycle implementation; handling of arbitrary versus templated Excel workbook structures.
 - **P3:** queue library and Redis data structures; workflow definition schema and mapping expression model; concurrency and rate-limit policy defaults.
 - **P4:** agent transport protocol and enrolment mechanism; TallyPrime interface; Windows packaging.

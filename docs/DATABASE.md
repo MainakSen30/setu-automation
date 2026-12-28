@@ -1,6 +1,6 @@
 # Setu — PostgreSQL Foundation & Core Schema
 
-**Status:** The PostgreSQL connection-pool foundation, versioned migration tooling, local development container, core identity/organisation schema and P1.1c authentication tables are implemented, and the API connects to PostgreSQL at startup. Migration `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships`; migration `000003_authentication` adds `user_sessions` and `email_verification_tokens`. Row Level Security policies, tenant-scoped repositories and organisation APIs do **not** exist; multi-tenancy remains a schema foundation, not complete enforcement. Production email delivery is not implemented.
+**Status:** The PostgreSQL connection-pool foundation, versioned migration tooling, local development container, core identity/organisation schema, P1.1c authentication tables and P1.1d organisation lifecycle services are implemented, and the API connects to PostgreSQL at startup. Migration `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships`; migration `000003_authentication` adds `user_sessions` and `email_verification_tokens`. P1.1d adds organisation creation/listing and request-scoped membership validation in `internal/organisation` against the existing schema; no new migration was required. Row Level Security policies, tenant-scoped repositories and full membership/role management do **not** exist; application-level membership checks are not equivalent to database-enforced tenant isolation, so multi-tenancy remains incomplete. Production email delivery is not implemented.
 
 This document covers local setup, configuration, pool usage, migrations, schema (including auth tables), tests and troubleshooting. For authentication design, endpoints and limitations see [ARCHITECTURE.md](ARCHITECTURE.md); for setup and environment variables see [../README.md](../README.md).
 
@@ -24,15 +24,15 @@ This document covers local setup, configuration, pool usage, migrations, schema 
   - `user_sessions` — opaque database-backed sessions for a global user, storing only SHA-256 hashes of session and CSRF tokens, expiry, throttled `last_used_at`, and revocation timestamp.
   - `email_verification_tokens` — single-use, expiring email verification tokens stored only as SHA-256 hashes, with at most one unconsumed token per user.
   - Lookup/partial indexes and `ON DELETE RESTRICT` foreign keys to `users`.
-- API database wiring in `cmd/api`: loads `SETU_DATABASE_URL`/pool settings, opens and pings the pool at startup, passes it to the auth service, and closes it during shutdown. Migrations still run only via `cmd/migrate`.
+- API database wiring in `cmd/api`: loads `SETU_DATABASE_URL`/pool settings, opens and pings the pool at startup, passes it to the auth and organisation services, and closes it during shutdown. Migrations still run only via `cmd/migrate`.
 - Local PostgreSQL 18 container with a named volume (`compose.yaml`) and placeholder variables (`.env.example`).
 - Unit tests and opt-in integration tests against a disposable `_test` database, including schema, constraint, ownership, composite tenant-key, auth/session lifecycle and concurrent revocation/verification tests.
 
 ### Not implemented
 
 - Production email delivery (the only non-default sender is a development file outbox; `UnavailableSender` makes registration return `503`).
-- OAuth, invitations, organisation/role management APIs, organisation switching, password reset and verification-resend endpoints. `users.password_hash` remains nullable in SQL for compatibility, but registration writes Argon2id hashes and login rejects accounts without a hash.
-- Repositories, domain services, RBAC/permission engine or organisation context on sessions.
+- OAuth, invitations, membership/role modification, ownership transfer, organisation deletion/switching, password reset and verification-resend endpoints. `users.password_hash` remains nullable in SQL for compatibility, but registration writes Argon2id hashes and login rejects accounts without a hash.
+- Tenant-scoped repositories, a full RBAC/permission engine, role-restricted domain endpoints, or organisation context persisted on sessions. P1.1d resolves organisation context per request in application middleware; that is an application-level membership check, not database-enforced tenant isolation.
 - Tenant-owned business tables (connections, credentials, workflows, triggers, executions, outbox, audit) and Row Level Security policies.
 - Production database operations, backups, least-privilege database roles, deployment migration orchestration, CI or telemetry.
 
@@ -45,8 +45,9 @@ This document covers local setup, configuration, pool usage, migrations, schema 
 | `internal/platform/database/config.go` | `LoadConfig`, `Config.Validate`, `Config.Redact`. Parses `SETU_DATABASE_*` variables and rejects invalid URLs or pool settings. |
 | `internal/platform/database/database.go` | `New(ctx, cfg)` builds a `*pgxpool.Pool`, applies pool settings, pings the database and returns it. `poolConfig` is shared with tests. |
 | `internal/platform/database/migrate.go` | `NewMigrator(cfg, dir)` wires golang-migrate with the `pgx5` database driver and `file://` source. |
-| `cmd/api/main.go` | Loads HTTP/auth/database config, opens and pings the pool, constructs the auth service and HTTP server, closes the pool on shutdown. |
+| `cmd/api/main.go` | Loads HTTP/auth/database config, opens and pings the pool, constructs the auth and organisation services and HTTP server, closes the pool on shutdown. |
 | `internal/auth/` | Password hashing, opaque token generation, validation, auth/session service, rate limiter, config and email sender boundary. |
+| `internal/organisation/` | Organisation validation and slug canonicalisation, transactional creation with initial owner membership, active-organisation listing, request-scoped membership/context resolution, role helper and context carrier. |
 | `cmd/migrate/main.go` | Explicit migration CLI: `up`, `down`, `version`, `force`. |
 | `migrations/` | Versioned `.up.sql` / `.down.sql` files (versions 1–3). |
 | `compose.yaml` | Local PostgreSQL 18 container for development only. |
@@ -54,6 +55,7 @@ This document covers local setup, configuration, pool usage, migrations, schema 
 | `internal/platform/database/database_integration_test.go` | Opt-in pool, connectivity and migration-discovery integration tests. |
 | `internal/platform/database/schema_integration_test.go` | Opt-in migration, catalog, constraint, ownership, multi-organisation and composite-FK integration tests. |
 | `internal/platform/database/auth_integration_test.go` | Opt-in auth/session lifecycle, concurrency, schema-constraint and end-to-end HTTP auth flow integration tests. |
+| `internal/platform/database/organisation_integration_test.go` | Opt-in organisation creation/rollback/duplicate/concurrent slug, listing/filtering, context-resolution/cross-organisation denial, role-checking and end-to-end HTTP organisation flow integration tests. |
 
 The migration CLI is separate from the API binary: `cmd/api` imports `internal/platform/database` for the connection pool and opens it at startup, but never runs migrations.
 
@@ -129,7 +131,7 @@ Authentication-specific settings are loaded by `internal/auth` (`SETU_ENV`, `SET
 
 ## 5. Pool usage
 
-`cmd/api` uses the pool lifecycle directly: it loads database config once at startup, calls `database.New(ctx, dbCfg)` with the signal-aware process context, closes the pool with `defer pool.Close()`, and exits with a redacted error if configuration or connectivity fails. The pool is shared by the auth service for the life of the process. Migrations are never run here.
+`cmd/api` uses the pool lifecycle directly: it loads database config once at startup, calls `database.New(ctx, dbCfg)` with the signal-aware process context, closes the pool with `defer pool.Close()`, and exits with a redacted error if configuration or connectivity fails. The pool is shared by the auth and organisation services for the life of the process. Migrations are never run here.
 
 ```go
 cfg, err := database.LoadConfig()
@@ -247,7 +249,7 @@ future tenant-owned tables:
 - An organisation can have many users; a user can belong to many organisations. Role and status are stored on `organisation_memberships`.
 - A user can have many sessions over time and multiple concurrently active sessions; each session belongs to one user. Sessions carry no organisation or role context.
 - A user can have many historic verification-token rows, but at most one unconsumed token at a time (partial unique index).
-- Authentication/session logic is implemented in `internal/auth`; organisation membership APIs, invitations, permission checks and RBAC are not implemented.
+- Authentication/session logic is implemented in `internal/auth`; organisation creation/listing and request-scoped membership resolution are implemented in `internal/organisation`. Invitations, membership/role modification, organisation switching/deletion and a full RBAC/permission engine are not implemented.
 
 ### 7.2 Allowed values
 
@@ -258,7 +260,7 @@ future tenant-owned tables:
 | `organisation_memberships.role` | `owner`, `admin`, `member` | None | Must be supplied explicitly. No functional permissions are derived yet. |
 | `organisation_memberships.status` | `active`, `invited`, `suspended` | None | Must be supplied explicitly. Only `active` owners satisfy the ownership invariant. |
 
-Transitions between allowed values are not restricted by the database beyond the active-owner invariant, timestamp checks and the `pending_verification`/`email_verified_at` rule. Application authentication enforces that only `active` users with `email_verified_at IS NOT NULL` can log in or use sessions: registration creates `pending_verification`; successful email verification sets `active` and `email_verified_at`; `suspended`/`disabled` users are rejected at login (after password verification) and existing sessions are rejected on subsequent requests. Invitation tokens and organisation role permissions remain unimplemented.
+Transitions between allowed values are not restricted by the database beyond the active-owner invariant, timestamp checks and the `pending_verification`/`email_verified_at` rule. Application authentication enforces that only `active` users with `email_verified_at IS NOT NULL` can log in or use sessions: registration creates `pending_verification`; successful email verification sets `active` and `email_verified_at`; `suspended`/`disabled` users are rejected at login (after password verification) and existing sessions are rejected on subsequent requests. Organisation endpoints require active memberships in active organisations; membership invitations, role modification, organisation deletion/transfer and role-restricted domain endpoints remain unimplemented.
 
 ### 7.3 Tables
 
@@ -377,9 +379,9 @@ Lifecycle and policy:
 ### 7.5 Organisation slug strategy
 
 - **Canonical form:** lowercase ASCII letters and digits only, hyphen-separated, 3–63 characters, no leading/trailing hyphen and no repeated hyphens (`^[a-z0-9]+(-[a-z0-9]+)*$`).
-- **Normalisation:** the database does not silently rewrite slugs. It rejects non-canonical input via `organisations_slug_format_check`. Future application/API code (not implemented) should derive or normalise slugs before insert (trim, lowercase, map spaces/separators to single hyphens, trim hyphens) and surface validation errors; it must show the resulting canonical slug to the user.
-- **Uniqueness:** `organisations_slug_key` is an exact unique constraint because valid slugs are already lowercase/canonical.
-- **Names:** organisation names are display values and are not unique; slug collisions are resolved by the application (for example with a suffix), not by suffixing automatically in the database.
+- **Normalisation:** the database does not silently rewrite slugs. It rejects non-canonical input via `organisations_slug_format_check`. `internal/organisation` canonicalises API input before insert: trim surrounding whitespace; lowercase ASCII letters; map runs of spaces/underscores/hyphens to a single hyphen; drop leading/trailing hyphens; reject non-ASCII or disallowed characters; enforce 3–63 characters. The canonical slug is stored and returned to the caller; malformed input receives a `400` validation error.
+- **Uniqueness:** `organisations_slug_key` is an exact unique constraint because valid slugs are already lowercase/canonical. API creation maps duplicate slugs (including canonical collisions and concurrent insert races) to `409` without exposing SQL errors; no automatic suffixing is performed.
+- **Names:** organisation names are display values and are not unique. The API trims names, rejects empty/control-character input and names over 200 characters, and stores the trimmed value; slug collisions are not resolved automatically.
 - **Reserved slugs:** no blocked/reserved-word list (for example `admin`, `api`, `www`) is enforced yet; add it when routing/slug resolution is implemented.
 
 ### 7.6 UUID strategy
@@ -408,8 +410,8 @@ Lifecycle and policy:
 - A row-level check can only enforce the rule for normal `INSERT`/`UPDATE`/`DELETE` DML. `TRUNCATE` does not fire row triggers, and superusers can disable triggers; application roles must not be granted `TRUNCATE` (no database roles are implemented yet). Multi-row statements, direct DDL or replication/session role changes are outside this guard.
 - The trigger executes with the invoking role's privileges. A future least-privilege application role that writes organisations/memberships must be able to lock the organisation row (for example `UPDATE` privilege on `organisations`) or the trigger function must be revisited deliberately. No roles exist yet; migrations/connection currently use the owning role.
 - The check covers `organisation_memberships.role` and `status` only. It does not require the owning user's `users.status` to be `active`, does not restrict membership status transitions, and does not enforce any role hierarchy beyond requiring an owner.
-- Ownership transfer/cleanup operations must still be orchestrated transactionally by future application services. The raw PostgreSQL error (`check_violation`, SQLSTATE `23514`) is not yet mapped to a domain error/API response.
-- Organisation deletion requires deleting its memberships and the organisation in the same transaction; future tenant-owned rows referencing the organisation/memberships must be removed or archived first because foreign keys use `RESTRICT`.
+- Organisation creation is now implemented transactionally in `internal/organisation`: the organisation and initial active `owner` membership are committed together and failed inserts roll back without orphan rows. Ownership transfer/cleanup operations still require future transactional application services; the raw PostgreSQL `check_violation` (SQLSTATE `23514`) is not mapped to a domain error/API response.
+- Organisation deletion is not implemented in the API. Deleting an organisation requires deleting its memberships and the organisation in the same transaction; future tenant-owned rows referencing the organisation/memberships must be removed or archived first because foreign keys use `RESTRICT`.
 
 ### 7.8 Tenant isolation and composite constraints
 
@@ -420,11 +422,17 @@ Lifecycle and policy:
 - Future tenant-owned tables are expected to include `organisation_id uuid NOT NULL REFERENCES organisations (id)` and reference org-owned parent rows using composite foreign keys against parent `UNIQUE (organisation_id, id)` anchors. `organisation_memberships` provides the first anchor: `UNIQUE (organisation_id, id)`.
 - Integration tests create a temporary representative tenant-owned probe table with `FOREIGN KEY (organisation_id, membership_id) REFERENCES organisation_memberships (organisation_id, id)` and verify that PostgreSQL rejects cross-organisation pairs (for example org A paired with a membership from org B), even though each ID exists individually. The probe table is dropped after the test.
 
+**Implemented application-level checks (P1.1d):**
+
+- Organisation creation requires an authenticated, email-verified user and CSRF validation; the user becomes an active `owner`. Listing joins `organisations` and `organisation_memberships` scoped to the authenticated user and returns only active organisations with active memberships.
+- Organisation-context middleware resolves the client-selected `X-Organisation-ID` on every request with a parameterised database query for an active membership in an active organisation; it does not trust client-supplied role/status/membership values and returns one generic denial for unknown, other-user, suspended-membership and inactive-organisation cases. Validated user/organisation/membership IDs and role are attached to the request context only (never persisted in the session).
+- These are **application-level membership checks**. They are not equivalent to database-enforced tenant isolation: they protect only the endpoints that run that middleware/query, and no RLS or scoped repository enforces the boundary for arbitrary SQL.
+
 **Not implemented (so tenant isolation is not complete):**
 
 - No tenant-owned business tables exist yet (connections, credentials, workflows, triggers, executions, etc.).
-- No tenant-scoped repositories, query guards or authorisation middleware exist; future tables and services must adopt the composite-FK pattern and always scope queries by the authenticated organisation context.
-- Row Level Security is **not enabled** (see below). Application code could still read arbitrary rows with a direct connection until RLS/repositories/permissions exist; do not treat the schema as full multi-tenant isolation.
+- No tenant-scoped repositories, query guards or reusable domain authorisation layer exist; future tables and services must adopt the composite-FK pattern and always scope queries by the validated organisation context.
+- Row Level Security is **not enabled** (see below). Application code could still read arbitrary rows with a direct connection until RLS/repositories/permissions exist; do not treat the schema or current application-level checks as full multi-tenant isolation.
 
 ### 7.9 Row Level Security decision
 
@@ -432,7 +440,7 @@ RLS is **not enabled** in migrations `000002` or `000003`.
 
 **Why not now:**
 
-- P1.1c authentication resolves a session only to a global user; it does not select an organisation or membership, so there is still no current-organisation context to derive. Policies would need a session setting that nothing sets yet.
+- P1.1c sessions remain global-user sessions. P1.1d establishes organisation context per request in Go middleware from `X-Organisation-ID` and an active-membership lookup, but that context is not a PostgreSQL transaction/session setting and no queries are automatically scoped.
 - There are no least-privilege application/worker database roles; the owner role bypasses RLS unless `FORCE ROW LEVEL SECURITY` is used, so enabling policies now would provide little real protection while adding complexity to migrations and tests.
 - No tenant-owned business tables with organisation-scoped data exist yet.
 
@@ -473,12 +481,13 @@ No foreign key uses `ON DELETE CASCADE` or `SET NULL`. The deliberate decision i
 - Restrictive foreign keys with no cascading deletes; composite foreign key rejects cross-organisation references (verified with a probe table).
 - Auth tables: 32-byte hash length checks for session/CSRF/verification hashes, unique token hashes, at most one unconsumed verification token per user, session expiry/revocation/last-used ordering checks, and verification-token expiry/consumption checks.
 - Auth service semantics verified by integration tests: Argon2id hashes stored and verifiable; pending accounts inactive; single-use atomic verification under concurrency; reissue invalidation; session hashes stored, expiry/revocation/status enforced; throttled `last_used_at`; CSRF session binding; concurrent revocation.
-- Rollback of `000003` then `000002` removes only their own objects and preserves the baseline version; reapply succeeds.
+- Organisation service semantics verified by integration tests: atomic creation with initial active owner; rollback leaves no orphan organisation when membership insertion fails; duplicate and concurrent canonical slug collisions yield one organisation and `ErrSlugTaken` for losers; UUIDv7 IDs; listing excludes inactive organisations, suspended/invited memberships and other users' organisations and returns deterministic order; context resolution rejects missing/malformed IDs with validation errors and unknown/other-user/suspended-membership/inactive-organisation cases with one `ErrAccessDenied`; roles resolve per selected organisation and the role helper behaves accordingly.
+- Rollback of `000003` then `000002` removes only their own objects and preserves the baseline version; reapply succeeds. P1.1d added no migration; the latest version remains 3.
 
 **Known limitations / deferred to later checkpoints:**
 
-- No production email delivery provider (development file outbox only; `UnavailableSender` causes registration `503`). No verification-resend HTTP endpoint, password reset, refresh tokens, OAuth, invitations, organisation creation/switch APIs or permission engine. Rate limits are in-process only.
-- Sessions are global-user sessions; there is no organisation context, tenant-scoped repositories or RLS enforcement.
+- No production email delivery provider (development file outbox only; `UnavailableSender` causes registration `503`). No verification-resend HTTP endpoint, password reset, refresh tokens, OAuth, invitations, membership/role modification, ownership transfer, organisation deletion/switching APIs or full permission engine. Rate limits are in-process only.
+- Sessions are global-user sessions; organisation context is resolved per request in application middleware from `X-Organisation-ID` and is not stored in sessions. There are no tenant-scoped repositories or RLS enforcement, so current membership checks are application-level only and do not constitute complete tenant isolation.
 - Database constraints are authoritative for storage; Go validation duplicates some rules for client errors (email shape/case-insensitive uniqueness, password length, pending/verified status). Future Go constants (roles/statuses) should be kept aligned with and tested against SQL checks.
 - Token expiry/revocation is evaluated by the application (`expires_at > now()`, `revoked_at IS NULL`); expired/revoked rows are retained for audit/history and are not automatically purged. No cleanup job exists.
 - Verification token rows are retained after consumption; reissuing deletes only unconsumed rows. Changing the policy would require updating the service and tests together.

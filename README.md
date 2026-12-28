@@ -5,7 +5,7 @@
 Setu is an India-first Integration Platform as a Service (iPaaS) for small and medium-sized manufacturing businesses. It connects the business applications manufacturers already use and automates the repetitive operational workflows between them — without replacing existing software or requiring custom integration development.
 
 > **Project status: early backend foundation and product discovery.**
-> Setu is **not** yet a production-ready integration platform. The implemented software is a Go API backed by PostgreSQL 18 with `GET /health` and email/password authentication endpoints (registration, email verification, login, logout and current user), Argon2id password hashing, opaque database-backed sessions, CSRF protection, in-process rate limiting and a development-only email outbox. There is **no production email provider** yet: without the development outbox, registration returns `503`. Organisation APIs, tenant-scoped repositories, Row Level Security, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
+> Setu is **not** yet a production-ready integration platform. The implemented software is a Go API backed by PostgreSQL 18 with `GET /health`, email/password authentication endpoints (registration, email verification, login, logout and current user), and basic organisation lifecycle endpoints (create an organisation with an initial owner, list the caller's active organisations, and resolve `GET /api/v1/organisations/current` from `X-Organisation-ID`), Argon2id password hashing, opaque database-backed sessions, CSRF protection, in-process rate limiting and a development-only email outbox. There is **no production email provider** yet: without the development outbox, registration returns `503`. Organisation context is resolved per request with application-level membership checks only: tenant-scoped repositories, Row Level Security, invitations, role management, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
 >
 > See [Project status](#project-status) for details.
 
@@ -74,6 +74,11 @@ The intended workflow for a Setu user:
   - `POST /api/v1/auth/login` — verifies the password with Argon2id and creates an opaque, revocable database-backed session; no tokens are returned in JSON.
   - `POST /api/v1/auth/logout` — requires authentication and CSRF validation, revokes the current session and clears cookies.
   - `GET /api/v1/auth/me` — returns the minimal identity of the authenticated user.
+- Organisation lifecycle (`internal/organisation`, `internal/httpserver`):
+  - `POST /api/v1/organisations` — authenticates via session and validates CSRF, canonicalises the slug, and creates the organisation plus its initial active `owner` membership in one transaction (`201`); duplicate slugs return `409`.
+  - `GET /api/v1/organisations` — lists only active organisations in which the caller has an active membership, in deterministic order (empty `organisations` array when none).
+  - `GET /api/v1/organisations/current` — requires `X-Organisation-ID` and re-checks an active membership in an active organisation against PostgreSQL on every request; the resolved organisation, membership ID and role are attached to the request context only (no organisation on the session).
+  - Small `Role`/`HasAnyRole` helper for `owner`, `admin` and `member`; no role modification, invitations, ownership transfer, switching or deletion endpoints exist.
 - Argon2id password hashing with embedded parameters, per-password random salts and a bounded concurrent-hashing capacity; opaque 256-bit session, CSRF and verification tokens stored only as SHA-256 hashes.
 - Session cookies are `HttpOnly` and `SameSite=Lax` (plus `Secure` in production); CSRF uses a double-submit cookie tied to the session plus the `X-CSRF-Token` header.
 - Fixed-window in-memory rate limits on login, registration and email verification (per process only; no Redis).
@@ -81,7 +86,7 @@ The intended workflow for a Setu user:
 - Explicit versioned SQL migration runner (`cmd/migrate`, using `golang-migrate` v4) with `up`, `down`, `version` and `force` commands.
 - Migrations: `000001_baseline` (no schema objects), `000002_identity_and_organisations` (`users`, `organisations`, `organisation_memberships`) and `000003_authentication` (`user_sessions`, `email_verification_tokens`).
 - Local PostgreSQL development container (`compose.yaml`) and `.env.example` placeholder variables.
-- Unit tests for configuration, HTTP routing/auth handlers, password hashing, token generation, validation, rate limiting, auth config and email outbox behaviour, plus opt-in integration tests against a disposable PostgreSQL test database (schema, constraints, migration rollback, auth/session lifecycle, concurrency and an end-to-end HTTP auth flow).
+- Unit tests for configuration, HTTP routing/auth/organisation handlers, password hashing, token generation, validation, slug canonicalisation, role helpers, rate limiting, auth config and email outbox behaviour, plus opt-in integration tests against a disposable PostgreSQL test database (schema, constraints, migration rollback, auth/session lifecycle, organisation creation/listing/context resolution, concurrency and end-to-end HTTP auth/organisation flows).
 
 ### Planned capabilities (not implemented)
 
@@ -98,7 +103,7 @@ Everything in the table below is **planned only**. No code for these capabilitie
 | Retry handling | Classify failures and retry transient errors with backoff; park unrecoverable runs for manual recovery. | Planned — not implemented |
 | Execution history | Per-organisation history of runs and steps with status, timing and sanitised error details. | Planned — not implemented |
 | Production email delivery | Real transactional email provider for verification messages (provider selection requires approval). | Planned — not implemented; development outbox only |
-| Organisation and user management | Organisation creation, invitations, organisation switching, role management and complete tenant isolation. | Schema foundation in migration `000002`; APIs and full isolation planned |
+| Organisation and user management | Organisation creation, listing, request-scoped organisation context, invitations, organisation switching, role management and complete tenant isolation. | Creation/listing/context implemented (P1.1d, application-level checks); invitations, role changes, switching/deletion and full isolation planned |
 
 ---
 
@@ -135,7 +140,7 @@ Proposed separation of responsibilities:
 - **Background execution** — workers that pick up trigger events and workflow runs from a queue, execute steps through connectors, persist execution state, apply retries and record results.
 - **Platform** — configuration, structured logging, observability and shared process concerns.
 
-Today only a thin slice exists: a single API process with a health endpoint and email/password authentication (registration, verification, login, logout, current user) backed by PostgreSQL, plus the explicit migration command and the identity/organisation/auth schema. The schema supports global users, organisations, organisation-scoped memberships, opaque sessions and email verification tokens, but organisation APIs, tenant-scoped repositories, Row Level Security, Redis, connectors, workers and application workflows are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Today only a thin slice exists: a single API process with a health endpoint, email/password authentication (registration, verification, login, logout, current user) and basic organisation lifecycle endpoints (create, list, resolve `X-Organisation-ID`) backed by PostgreSQL, plus the explicit migration command and the identity/organisation/auth schema. The schema supports global users, organisations, organisation-scoped memberships, opaque sessions and email verification tokens. Organisation access is checked in application middleware against PostgreSQL on every request, but invitations, role changes, organisation switching/deletion, tenant-scoped repositories, Row Level Security, Redis, connectors, workers and application workflows are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -150,8 +155,9 @@ setu/
 │       └── main.go              # Explicit migration CLI: up, down, version, force
 ├── internal/
 │   ├── config/                  # Environment-based configuration loading and validation
-│   ├── httpserver/              # HTTP routes, auth handlers/middleware and server lifecycle
+│   ├── httpserver/              # HTTP routes, auth/organisation handlers and middleware, server lifecycle
 │   ├── auth/                    # Password hashing, tokens, auth/session service, config, email boundary
+│   ├── organisation/            # Organisation validation, creation/listing, context resolution and role helper
 │   └── platform/
 │       ├── logger.go            # Structured JSON logging
 │       └── database/            # PostgreSQL pool config/construction and migration wiring
@@ -397,7 +403,7 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 | Phase | Focus | Status |
 | --- | --- | --- |
 | **P0** | **Product discovery and validation.** Interview manufacturers in candidate segments; validate problem severity, workflows, buying process, willingness to pay and connector feasibility. Exit with an evidence-backed initial segment, workflow set and connector list. | In progress |
-| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL foundation, versioned migrations, identity/organisation schema, and email/password authentication with session management are in place. Next: production email provider decision, credential encryption foundation, CI. | In progress (scaffold, PostgreSQL foundation, core schema and P1.1c authentication complete) |
+| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL foundation, versioned migrations, identity/organisation schema, email/password authentication with session management, and organisation creation/listing/context resolution are in place. Next: production email provider decision, credential encryption foundation, CI. | In progress (scaffold, PostgreSQL foundation, core schema, P1.1c authentication and P1.1d organisation lifecycle complete) |
 | **P2** | **Initial application connectors.** Connector contract and registry, first cloud connectors (Excel, Zoho Inventory) with OAuth, connection testing and initial triggers/actions. | Not started |
 | **P3** | **Workflow execution engine.** Workflow definitions and versioning, trigger management, field mapping, background workers, retries, failure classification, dead-letter handling, execution history and manual recovery. | Not started |
 | **P4** | **Local Tally connector.** Go local connector agent with outbound secure connection, TallyPrime integration, enrolment and revocation, and an end-to-end Tally workflow. | Not started |
@@ -414,8 +420,8 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 
 - No application integrations exist.
 - No workflow execution, background processing, retries or execution history exist.
-- PostgreSQL connection-pool, migration tooling, the identity/organisation schema (`users`, `organisations`, `organisation_memberships`) and authentication/session tables (`user_sessions`, `email_verification_tokens`) exist, and the API performs email/password registration, email verification, login, logout and current-user lookup with hashed passwords, hashed opaque session tokens, CSRF protection and in-process rate limits.
-- There is no production email provider yet (registration fails safely with `503` unless the development file outbox is configured outside production), no verification-resend or password-reset endpoints, and rate limits are per-process only. Organisation APIs, tenant-scoped repositories, Row Level Security, business-domain tables, Redis and frontend do not exist, so multi-tenancy is a schema foundation rather than complete enforcement.
+- PostgreSQL connection-pool, migration tooling, the identity/organisation schema (`users`, `organisations`, `organisation_memberships`) and authentication/session tables (`user_sessions`, `email_verification_tokens`) exist, and the API performs email/password registration, email verification, login, logout and current-user lookup with hashed passwords, hashed opaque session tokens, CSRF protection and in-process rate limits. It also supports creating an organisation with an initial active owner, listing the caller's active organisations and resolving an organisation context from `X-Organisation-ID`.
+- There is no production email provider yet (registration fails safely with `503` unless the development file outbox is configured outside production), no verification-resend or password-reset endpoints, and rate limits are per-process only. Organisation invitations, membership/role changes, ownership transfer, organisation switching/deletion, tenant-scoped repositories, Row Level Security, business-domain tables, Redis and frontend do not exist, so multi-tenancy is still incomplete: current organisation checks are application-level only and are not database-enforced tenant isolation.
 - The market segments, ideal customer profile, workflows, MVP scope and connector choices in `docs/PRODUCT.md` are hypotheses awaiting validation.
 - The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation, PostgreSQL tooling and the core identity/organisation schema are implemented.
 

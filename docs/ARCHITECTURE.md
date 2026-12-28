@@ -1,6 +1,6 @@
 # Setu — Architecture Proposal
 
-**Status:** Proposal for the initial engineering foundation. Only the minimal Go API scaffold described in [Current state](#2-current-state-implemented) exists today. Everything else in this document is a proposed design, not implemented software.
+**Status:** Proposal for the initial engineering foundation. Only the minimal Go API scaffold and PostgreSQL foundation described in [Current state](#2-current-state-implemented) exist today; the API is not yet connected to PostgreSQL. Everything else in this document is a proposed design, not implemented software.
 
 **Related documents:** [README.md](../README.md) · [docs/PRODUCT.md](PRODUCT.md)
 
@@ -29,17 +29,28 @@ The repository currently contains a minimal, runnable Go API:
 
 | Component | Location | Responsibility today |
 | --- | --- | --- |
-| API entry point | `cmd/api/main.go` | Loads configuration, wires the logger and HTTP server, listens for `SIGINT`/`SIGTERM`, runs graceful shutdown. |
+| API entry point | `cmd/api/main.go` | Loads configuration, wires the logger and HTTP server, listens for `SIGINT`/`SIGTERM`, runs graceful shutdown. Does not import the database package or require database configuration. |
 | Configuration | `internal/config` | Loads and validates `SETU_HTTP_ADDR` (default `:8090`). |
 | HTTP server | `internal/httpserver` | Chi router, request ID, structured request logging, panic recovery, JSON error responses, `GET /health`, server timeouts, graceful shutdown. |
 | Platform | `internal/platform` | Structured JSON logger built on `log/slog`. |
+| Database foundation | `internal/platform/database` | Environment-driven PostgreSQL config and validation (`SETU_DATABASE_URL`, pool size and connection lifetime; credentials redacted from errors), `pgxpool` construction with ping-on-connect and clean `Close`, and migrator wiring. |
+| Migration CLI | `cmd/migrate` | Explicit `up [N]`, `down N`, `version` and `force VERSION` commands using golang-migrate. Never run on API startup. |
+| Migrations | `migrations/` | Versioned `.up.sql` / `.down.sql` files. Baseline `000001_baseline` intentionally creates no schema objects. |
+| Local database | `compose.yaml`, `.env.example` | PostgreSQL 18 container with a named data volume and placeholder credentials for local development only. |
 
-Explicitly **not present**: database, migrations, Redis, queues, authentication, organisations, credentials, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
+Explicitly **not present**: application schema/tables (organisations, users, memberships, credentials, workflows, executions), database wiring in the API, Redis, queues, authentication, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
 
-The current request path is:
+The current request path is unchanged and works with no database configured:
 
 ```text
 client → httpserver (middleware) → GET /health → {"status":"ok"}
+```
+
+The database path is separate from the API process:
+
+```text
+cmd/migrate → internal/platform/database (config + migrator) → PostgreSQL
+future API/worker → internal/platform/database (config + pool) → PostgreSQL   (not implemented)
 ```
 
 ---
@@ -99,7 +110,7 @@ cmd/
 internal/
   config/         Configuration loading and validation
   httpserver/     HTTP transport for the API
-  platform/       Logging, telemetry, shared process concerns
+  platform/       Logging, telemetry, shared process concerns (database/ holds PostgreSQL pool config, construction and migrator)
   tenancy/        Organisations, users, memberships, roles
   auth/           Authentication and session/token handling
   connections/    Per-organisation connections and integration registry
@@ -109,7 +120,7 @@ internal/
   triggers/       Trigger registration, webhooks, polling, schedules
   execution/      Execution engine, retries, failure handling
   queue/          Job enqueue/consume contract and Redis implementation
-  store/          PostgreSQL access and migrations
+  store/          Domain repositories and queries over PostgreSQL (later; foundation lives in platform/database)
 ```
 
 ---
@@ -133,7 +144,7 @@ internal/
 - Secrets (database credentials, encryption keys, OAuth client secrets, signing keys) are never committed, never logged and are loaded from a secret manager or environment injection in production.
 - Configuration is passed explicitly into components; no hidden global config.
 
-**Today:** `SETU_HTTP_ADDR` only. Future additions: database DSN, Redis address, encryption key references, OAuth client credentials, telemetry exporters, public base URL, environment name.
+**Today:** the API reads `SETU_HTTP_ADDR` only. The database foundation reads `SETU_DATABASE_URL`, `SETU_DATABASE_MAX_CONNS` (default 10), `SETU_DATABASE_MIN_CONNS` (default 0) and `SETU_DATABASE_MAX_CONN_LIFETIME` (default 1h); database errors redact the URL and password. The API does not read database variables yet. Future additions: Redis address, encryption key references, OAuth client credentials, telemetry exporters, public base URL, environment name.
 
 ### 4.3 Business logic
 
@@ -216,11 +227,18 @@ Execution concurrency is bounded per organisation and per connector so one tenan
 
 ### 4.12 PostgreSQL
 
-- **System of record** for organisations, users, memberships, connections (metadata), workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries.
-- Accessed with `pgx` using parameterised queries; no ORM unless adopted deliberately later.
-- Schema changes are managed with versioned migrations (tool selected in P1). Every tenant-owned table includes `organisation_id` and appropriate composite indexes.
-- Transactions cover state changes that must be atomic (for example execution state + outbox insert).
-- Operational requirements: automated backups with point-in-time recovery, encryption at rest, least-privilege database roles per process, connection pooling, and tested restore procedures.
+- **System of record (planned):** organisations, users, memberships, connections (metadata), workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries. No application tables exist yet.
+- **Driver and pooling:** accessed with `pgx` (`pgx/v5`) using parameterised queries; no ORM.
+  - **Implemented foundation (`internal/platform/database`):** environment-driven config with validation and defaults (`SETU_DATABASE_URL`; `SETU_DATABASE_MAX_CONNS` default 10; `SETU_DATABASE_MIN_CONNS` default 0, not greater than max; `SETU_DATABASE_MAX_CONN_LIFETIME` default 1h, greater than zero). `database.New(ctx, cfg)` validates configuration, builds a `pgxpool` with the configured limits, applies a 5-second default connect timeout when the URL does not specify one, pings to verify connectivity, and closes the pool if construction or ping fails. The caller owns the pool and closes it with `Close()`. Errors returned from configuration, construction and the migration CLI redact the URL and any embedded password.
+  - **Connection lifecycle:** the pool is intended to be long-lived per process and closed during graceful shutdown. The API does not construct a pool yet: it starts, serves `GET /health` and shuts down without any database configuration. Wiring the pool into the API and adding a readiness check are planned.
+- **Migrations (implemented):**
+  - Versioned SQL files live in `migrations/` as `NNNNNN_name.up.sql` and `NNNNNN_name.down.sql`, applied with `github.com/golang-migrate/migrate/v4` (file source, `pgx/v5` database driver) through `cmd/migrate`. golang-migrate records the version and dirty flag in the `schema_migrations` table in the target database.
+  - Commands: `up [N]`, `down N`, `version`, `force VERSION` (recovery only), with `-path DIR` defaulting to `migrations`. Migration credentials come from `SETU_DATABASE_URL`.
+  - Migrations are **explicit**: neither the API nor any other process applies migrations automatically at startup. Every migration must have a working down migration. A failed migration leaves the version marked dirty; fix the cause, then use `force` to restore the last good version.
+  - `000001_baseline` intentionally creates no schema objects. Identity, tenancy and domain schema are deferred until those designs are settled, so the pipeline is exercised without committing to premature tables.
+- **Future tenant isolation (planned):** every tenant-owned table includes `organisation_id NOT NULL`, references to tenant rows are validated against the same organisation, and appropriate composite indexes are added. PostgreSQL row-level security will be evaluated as an additional safety net (decision pending in P1).
+- **Transactions (planned):** cover state changes that must be atomic (for example execution state + outbox insert).
+- **Operational requirements (planned for production):** automated backups with point-in-time recovery, encryption at rest, least-privilege database roles per process (application, worker, migration), connection pooling, and tested restore procedures. The local Compose container and placeholder credentials are for development only.
 
 ### 4.13 Redis
 
@@ -238,7 +256,7 @@ See [section 8](#8-local-connector-architecture-proposed). In summary: an outbou
 - **Logs:** structured JSON via `log/slog` (already in place for the API). Requests, executions and connector calls carry correlation identifiers: `request_id`, `organisation_id`, `execution_id`, `connection_id`. Logs never include credentials, tokens or full sensitive payloads.
 - **Traces:** OpenTelemetry tracing across API requests, queue processing, execution steps and outbound connector calls, propagated through job metadata.
 - **Metrics:** Prometheus metrics for HTTP latency/error rate, queue depth and job age, execution throughput and success/failure by error class, connector latency and rate-limit events, retry and dead-letter counts.
-- **Health:** liveness (`/health`, process is running) and readiness (dependencies reachable) separated when dependencies are added.
+- **Health:** liveness (`/health`, process is running) and readiness (dependencies reachable) separated when dependencies are added. Today `/health` is process-only and does not check PostgreSQL.
 - **Alerting:** queue backlog, elevated failure or dead-letter rates, credential refresh failures, webhook verification failures and agent disconnections.
 
 ---
@@ -378,7 +396,7 @@ TallyPrime is typically installed on a Windows machine inside the customer's off
 
 ## 9. Core data model direction (proposed)
 
-Illustrative entities, to be refined when persistence is implemented. None exist yet.
+Illustrative entities, to be refined when persistence is implemented. None exist yet; the baseline migration intentionally creates no tables.
 
 | Entity | Purpose | Tenant-scoped |
 | --- | --- | --- |
@@ -401,7 +419,8 @@ Illustrative entities, to be refined when persistence is implemented. None exist
 
 These will be recorded as short decision records when resolved in the relevant phase:
 
-- **P1:** database schema and migration tooling; session/API authentication mechanism; password hashing; whether to adopt PostgreSQL RLS from the start; credential encryption key management choice (cloud KMS vs. self-managed key).
+- **P1 (resolved):** migration tooling — `golang-migrate` v4 with the `pgx/v5` database driver and file source, wrapped by `cmd/migrate`; SQL migrations live in `migrations/`.
+- **P1 (pending):** application database schema and identity/tenancy model; when and how the API wires the connection pool and readiness check; session/API authentication mechanism; password hashing; whether to adopt PostgreSQL RLS from the start; credential encryption key management choice (cloud KMS vs. self-managed key).
 - **P2:** connector contract shape; OAuth callback and token lifecycle implementation; handling of arbitrary versus templated Excel workbook structures.
 - **P3:** queue library and Redis data structures; workflow definition schema and mapping expression model; concurrency and rate-limit policy defaults.
 - **P4:** agent transport protocol and enrolment mechanism; TallyPrime interface; Windows packaging.

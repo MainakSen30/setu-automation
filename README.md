@@ -5,7 +5,7 @@
 Setu is an India-first Integration Platform as a Service (iPaaS) for small and medium-sized manufacturing businesses. It connects the business applications manufacturers already use and automates the repetitive operational workflows between them — without replacing existing software or requiring custom integration development.
 
 > **Project status: initial scaffolding and product discovery.**
-> Setu is **not** yet a production-ready integration platform. The only implemented software in this repository is a minimal Go API process with a health endpoint. Application connectors, workflow execution and every other planned capability described in this document are **not implemented**.
+> Setu is **not** yet a production-ready integration platform. The implemented software in this repository is a minimal Go API process with a health endpoint, plus PostgreSQL connection-pool and migration tooling that is not yet wired into the API. Application schema, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
 >
 > See [Project status](#project-status) for details.
 
@@ -64,14 +64,18 @@ The intended workflow for a Setu user:
 
 ## Planned product capabilities
 
-### Implemented in this scaffold
+### Implemented today
 
-- Minimal Go HTTP API (`cmd/api`) using Chi.
+- Minimal Go HTTP API (`cmd/api`) using Chi. The API starts without any database configuration and does not connect to PostgreSQL.
 - `GET /health` endpoint returning `{"status":"ok"}`.
 - Environment-based configuration for the HTTP listen address.
 - Structured JSON logging using `log/slog`.
 - Graceful shutdown on `SIGINT` and `SIGTERM`.
-- Unit tests for configuration loading and HTTP routing.
+- PostgreSQL connection-pool configuration and construction (`internal/platform/database`, using `pgx/v5`): environment-driven settings, validation, defaults, ping on connect and clean pool closure. It is **not wired into the API lifecycle** yet.
+- Explicit versioned SQL migration runner (`cmd/migrate`, using `golang-migrate` v4) with `up`, `down`, `version` and `force` commands. Migrations never run on API startup.
+- Initial baseline migration (`migrations/000001_baseline`), intentionally creating no business tables.
+- Local PostgreSQL development container (`compose.yaml`) and `.env.example` placeholder variables.
+- Unit tests for configuration, HTTP routing, database configuration and the migration CLI, plus opt-in integration tests against a disposable PostgreSQL test database.
 
 ### Planned capabilities (not implemented)
 
@@ -99,14 +103,15 @@ Everything in the table below is **planned only**. No code for these capabilitie
 | HTTP router | [Chi](https://github.com/go-chi/chi) v5 (`github.com/go-chi/chi/v5`) | **In use** |
 | Logging | Standard library `log/slog` (JSON handler) | **In use** |
 | Testing | Standard library `testing` and `net/http/httptest` | **In use** |
-| Database | PostgreSQL | Selected direction — not integrated yet |
-| Database driver | `pgx` | Selected direction — dependency not added yet |
+| Database | PostgreSQL (local development pinned to 18) | **Foundation in use** — no application schema; not wired into the API |
+| Database driver | [`pgx`](https://github.com/jackc/pgx) v5 (`github.com/jackc/pgx/v5`) | **In use** — pool foundation; API does not import it yet |
+| Database migrations | [`golang-migrate`](https://github.com/golang-migrate/migrate) v4 | **In use** — via `cmd/migrate` |
 | Job coordination and caching | Redis | Planned |
 | Background workers | Go workers (same module) | Planned |
 | Observability | OpenTelemetry, Prometheus | Planned |
 | Frontend | Next.js, React, TypeScript, Tailwind CSS | Planned — `web/` is a placeholder only |
 
-No database driver, Redis client, telemetry SDK or frontend tooling is installed. The only third-party Go dependency is Chi.
+No ORM, Redis client, telemetry SDK or frontend tooling is installed. The direct third-party Go dependencies are Chi, pgx and golang-migrate.
 
 ---
 
@@ -122,7 +127,7 @@ Proposed separation of responsibilities:
 - **Background execution** — workers that pick up trigger events and workflow runs from a queue, execute steps through connectors, persist execution state, apply retries and record results.
 - **Platform** — configuration, structured logging, observability and shared process concerns.
 
-Today only a thin slice exists: a single API process with a health endpoint, configuration and structured logging. Database, Redis, connectors, workers and tenancy are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Today only a thin slice exists: a single API process with a health endpoint, configuration and structured logging, plus a PostgreSQL foundation (connection-pool configuration/construction and an explicit migration command) that is not yet wired into the API or backed by any application tables. Redis, connectors, workers and tenancy are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -131,26 +136,37 @@ Today only a thin slice exists: a single API process with a health endpoint, con
 ```text
 setu/
 ├── cmd/
-│   └── api/
-│       └── main.go              # API process entry point: config, signals, graceful shutdown
+│   ├── api/
+│   │   └── main.go              # API process entry point: config, signals, graceful shutdown
+│   └── migrate/
+│       └── main.go              # Explicit migration CLI: up, down, version, force
 ├── internal/
 │   ├── config/                  # Environment-based configuration loading and validation
 │   ├── httpserver/              # HTTP routes, middleware, handlers and server lifecycle
-│   └── platform/                # Shared process-level building blocks (structured logging)
+│   └── platform/
+│       ├── logger.go            # Structured JSON logging
+│       └── database/            # PostgreSQL pool config/construction and migration wiring
+├── migrations/
+│   ├── 000001_baseline.up.sql   # Baseline migration (no business tables)
+│   └── 000001_baseline.down.sql
 ├── docs/
 │   ├── PRODUCT.md               # Product brief: problem, market, hypotheses, MVP scope, discovery questions
-│   └── ARCHITECTURE.md          # Technical architecture proposal
+│   ├── ARCHITECTURE.md          # Technical architecture proposal
+│   └── DATABASE.md              # PostgreSQL local setup, pool usage, migrations and tests
 ├── web/
 │   └── README.md                # Frontend placeholder — Next.js app not initialised yet
 ├── .editorconfig                # Editor formatting conventions
+├── .env.example                 # Local development variable placeholders (copy to .env)
 ├── .gitignore                   # Ignored build artefacts, local secrets and tooling files
+├── compose.yaml                 # Local PostgreSQL container (development only)
 ├── go.mod                       # Go module definition (`example.com/setu`)
 ├── go.sum                       # Go dependency checksums
 └── README.md                    # This document
 ```
 
-- `cmd/` holds executable entry points. Only `cmd/api` exists today.
+- `cmd/` holds executable entry points: `cmd/api` runs the API and `cmd/migrate` applies versioned migrations.
 - `internal/` holds code private to this module. It is split by responsibility, not by layer-specific frameworks.
+- `migrations/` holds versioned `.up.sql` / `.down.sql` migration files.
 - `docs/` holds product and engineering documentation.
 - `web/` is reserved for the future Next.js application. It contains no application code.
 
@@ -164,8 +180,9 @@ The Go module path `example.com/setu` is a temporary placeholder until the canon
 
 - **Go 1.26.1 or newer** (required by the `go` directive in `go.mod`).
 - `curl` (optional, for checking the health endpoint).
+- For PostgreSQL work only (migrations and integration tests): Docker with Compose (Docker Desktop, Colima or OrbStack) or a local PostgreSQL 18 instance.
 
-No database, Redis, Node.js or other runtime is required. There are no environment files to create.
+The API server requires no database, Redis, Node.js or environment file. PostgreSQL is optional for normal API development and is needed only to run migrations or integration tests.
 
 ### Run the API
 
@@ -210,6 +227,17 @@ Stop the server with `Ctrl+C`. The process handles `SIGINT` and `SIGTERM`: it st
 go test ./...
 ```
 
+This runs unit tests only; database integration tests are excluded by a build tag and skip unless explicitly configured.
+
+To run the integration tests, create a disposable PostgreSQL database whose name ends in `_test`, for example `setu_test`, then:
+
+```sh
+SETU_TEST_DATABASE_URL='postgres://setu:replace-with-local-password@localhost:5432/setu_test?sslmode=disable' \
+  go test -tags=integration ./...
+```
+
+Integration tests are safe by design: they refuse URLs whose database name does not end in `_test`, only create and drop their own tables, and skip when `SETU_TEST_DATABASE_URL` is unset. Never point them at a shared or production database. See [docs/DATABASE.md](docs/DATABASE.md) for details.
+
 ### Run Go vet
 
 ```sh
@@ -226,13 +254,82 @@ A clean tree prints nothing. Run `gofmt -w .` to format files.
 
 ### Configuration
 
-Configuration is read from environment variables at startup. Invalid values fail fast with a clear error.
+Configuration is read from environment variables. Invalid values fail fast with a clear error. Go binaries do not load `.env` files automatically.
+
+**API (`cmd/api`):**
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `SETU_HTTP_ADDR` | No | `:8090` | TCP address the API listens on, in `host:port` form (for example `127.0.0.1:9000` or `:8090`). Must include a port. |
 
-There are no other environment variables yet. Configuration for databases, Redis, secrets and telemetry will be added alongside those features and documented here.
+The API does not read any database variable yet.
+
+**Database tooling (`cmd/migrate`, `internal/platform/database`):**
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SETU_DATABASE_URL` | Yes, for migrations and database code | — | PostgreSQL connection URL (`postgres://` or `postgresql://`) with a host and database name, for example `postgres://setu:password@localhost:5432/setu?sslmode=disable`. |
+| `SETU_DATABASE_MAX_CONNS` | No | `10` | Maximum number of connections in the pool (whole number, at least `1`). |
+| `SETU_DATABASE_MIN_CONNS` | No | `0` | Minimum number of connections kept in the pool (whole number, at least `0`, not greater than `SETU_DATABASE_MAX_CONNS`). |
+| `SETU_DATABASE_MAX_CONN_LIFETIME` | No | `1h` | Maximum lifetime of a pooled connection, as a Go duration such as `30m` or `1h`. Must be greater than zero. |
+
+Database validation errors never include the connection URL or password. Unsupported URL schemes, missing host or database name, unknown connection parameters and invalid pool settings are rejected.
+
+**Local PostgreSQL container (`compose.yaml`, read from `.env` by Docker Compose):**
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `POSTGRES_USER` | `setu` | Database role created in the container. |
+| `POSTGRES_PASSWORD` | Required (no default) | Role password. Set a local-only value in `.env`; never reuse a real credential. |
+| `POSTGRES_DB` | `setu` | Database created in the container. |
+| `SETU_POSTGRES_PORT` | `5432` | Host port (bound to `127.0.0.1`) mapped to PostgreSQL. Change it if `5432` is already in use. |
+
+These settings are for local development only. Configuration for Redis, secrets and telemetry will be added alongside those features and documented here.
+
+### PostgreSQL (local development)
+
+The API does not connect to PostgreSQL yet; the database is used by `cmd/migrate` and the integration tests. The local container is for development only and is not suitable for production.
+
+1. Copy the template and set a local-only password in `.env` (ignored by Git):
+
+   ```sh
+   cp .env.example .env
+   # Edit POSTGRES_PASSWORD in .env and keep SETU_DATABASE_URL in sync.
+   ```
+
+2. Start PostgreSQL 18 with Docker Compose (Docker Desktop, Colima or OrbStack). With Colima, run `colima start` first:
+
+   ```sh
+   docker compose up -d
+   docker compose ps
+   ```
+
+3. Export the connection URL in your shell. Go binaries do not read `.env`:
+
+   ```sh
+   set -a; . ./.env; set +a
+   export SETU_DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable"
+   ```
+
+   If `5432` is already used by another PostgreSQL (for example a local Homebrew install), set `SETU_POSTGRES_PORT` to another port such as `55432` in `.env` before starting Compose. The container binds only to `127.0.0.1`.
+
+4. Apply migrations explicitly (never on API startup):
+
+   ```sh
+   go run ./cmd/migrate up
+   go run ./cmd/migrate version
+   go run ./cmd/migrate down 1
+   ```
+
+   `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
+
+Data lives in the named volume `setu_postgres_data` and survives container restarts:
+
+- `docker compose stop` — stop the container, keep data.
+- `docker compose down` — remove the container and network, keep data.
+- `docker compose down -v` — remove the container and delete the local data volume (local development only).
+
+See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, integration tests and troubleshooting.
 
 ### Frontend
 
@@ -259,7 +356,7 @@ There are no other environment variables yet. Configuration for databases, Redis
 | Phase | Focus | Status |
 | --- | --- | --- |
 | **P0** | **Product discovery and validation.** Interview manufacturers in candidate segments; validate problem severity, workflows, buying process, willingness to pay and connector feasibility. Exit with an evidence-backed initial segment, workflow set and connector list. | In progress |
-| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown (this repository). Next: PostgreSQL connectivity and migrations, organisation/user/membership model, authentication, credential encryption foundation, CI. | In progress (scaffold complete) |
+| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL connection-pool foundation and versioned migrations are in place. Next: wire the pool into the API, organisation/user/membership model, authentication, credential encryption foundation, CI. | In progress (scaffold and PostgreSQL foundation complete) |
 | **P2** | **Initial application connectors.** Connector contract and registry, first cloud connectors (Excel, Zoho Inventory) with OAuth, connection testing and initial triggers/actions. | Not started |
 | **P3** | **Workflow execution engine.** Workflow definitions and versioning, trigger management, field mapping, background workers, retries, failure classification, dead-letter handling, execution history and manual recovery. | Not started |
 | **P4** | **Local Tally connector.** Go local connector agent with outbound secure connection, TallyPrime integration, enrolment and revocation, and an end-to-end Tally workflow. | Not started |
@@ -276,9 +373,9 @@ There are no other environment variables yet. Configuration for databases, Redis
 
 - No application integrations exist.
 - No workflow execution, background processing, retries or execution history exist.
-- No database, Redis, authentication, multi-tenancy or frontend exist.
+- PostgreSQL connection-pool and migration tooling exists, but it is not wired into the API and no application tables, authentication, multi-tenancy, Redis or frontend exist.
 - The market segments, ideal customer profile, workflows, MVP scope and connector choices in `docs/PRODUCT.md` are hypotheses awaiting validation.
-- The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation is implemented.
+- The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation and PostgreSQL tooling are implemented.
 
 ---
 
@@ -286,4 +383,5 @@ There are no other environment variables yet. Configuration for databases, Redis
 
 - [docs/PRODUCT.md](docs/PRODUCT.md) — product brief, customer hypotheses, MVP scope and discovery questions.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — proposed technical architecture, multi-tenancy, execution reliability, security and local connector design.
+- [docs/DATABASE.md](docs/DATABASE.md) — PostgreSQL local setup, configuration, pool usage, migrations, tests and troubleshooting.
 - [web/README.md](web/README.md) — frontend placeholder and planned scope.

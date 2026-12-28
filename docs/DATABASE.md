@@ -1,8 +1,8 @@
 # Setu — PostgreSQL Foundation & Core Schema
 
-**Status:** The PostgreSQL connection-pool foundation, versioned migration tooling, local development container and the core identity/organisation schema are implemented. Migration `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships` with database constraints, indexes, restrictive foreign keys and an active-owner invariant trigger. The API process does **not** connect to PostgreSQL yet and starts without any database configuration. Authentication, sessions, Row Level Security policies and tenant-scoped repositories do **not** exist; multi-tenancy is a schema foundation, not complete enforcement.
+**Status:** The PostgreSQL connection-pool foundation, versioned migration tooling, local development container, core identity/organisation schema and P1.1c authentication tables are implemented, and the API connects to PostgreSQL at startup. Migration `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships`; migration `000003_authentication` adds `user_sessions` and `email_verification_tokens`. Row Level Security policies, tenant-scoped repositories and organisation APIs do **not** exist; multi-tenancy remains a schema foundation, not complete enforcement. Production email delivery is not implemented.
 
-This document covers local setup, configuration, pool usage, migrations, the core schema, tests and troubleshooting. For product and system design see [ARCHITECTURE.md](ARCHITECTURE.md); for general development setup see [../README.md](../README.md).
+This document covers local setup, configuration, pool usage, migrations, schema (including auth tables), tests and troubleshooting. For authentication design, endpoints and limitations see [ARCHITECTURE.md](ARCHITECTURE.md); for setup and environment variables see [../README.md](../README.md).
 
 ---
 
@@ -20,14 +20,19 @@ This document covers local setup, configuration, pool usage, migrations, the cor
   - `organisations` — tenant/customer accounts.
   - `organisation_memberships` — organisation-scoped roles and statuses linking users to organisations.
   - Check constraints, unique constraints/indexes, `ON DELETE RESTRICT` foreign keys, the `(organisation_id, id)` composite tenant anchor and deferred trigger enforcement of the active-owner invariant.
+- Migration `000003_authentication`:
+  - `user_sessions` — opaque database-backed sessions for a global user, storing only SHA-256 hashes of session and CSRF tokens, expiry, throttled `last_used_at`, and revocation timestamp.
+  - `email_verification_tokens` — single-use, expiring email verification tokens stored only as SHA-256 hashes, with at most one unconsumed token per user.
+  - Lookup/partial indexes and `ON DELETE RESTRICT` foreign keys to `users`.
+- API database wiring in `cmd/api`: loads `SETU_DATABASE_URL`/pool settings, opens and pings the pool at startup, passes it to the auth service, and closes it during shutdown. Migrations still run only via `cmd/migrate`.
 - Local PostgreSQL 18 container with a named volume (`compose.yaml`) and placeholder variables (`.env.example`).
-- Unit tests and opt-in integration tests against a disposable `_test` database, including schema, constraint, ownership and composite tenant-key tests.
+- Unit tests and opt-in integration tests against a disposable `_test` database, including schema, constraint, ownership, composite tenant-key, auth/session lifecycle and concurrent revocation/verification tests.
 
 ### Not implemented
 
-- Database wiring in `cmd/api` (the API does not import `internal/platform/database` or read database variables).
-- Authentication, sessions, password hashing, email verification delivery, OAuth, invitations or organisation/role management APIs. `users.password_hash` is reserved for P1.1c and is nullable.
-- Repositories, domain services, RBAC/permission engine or organisation switching.
+- Production email delivery (the only non-default sender is a development file outbox; `UnavailableSender` makes registration return `503`).
+- OAuth, invitations, organisation/role management APIs, organisation switching, password reset and verification-resend endpoints. `users.password_hash` remains nullable in SQL for compatibility, but registration writes Argon2id hashes and login rejects accounts without a hash.
+- Repositories, domain services, RBAC/permission engine or organisation context on sessions.
 - Tenant-owned business tables (connections, credentials, workflows, triggers, executions, outbox, audit) and Row Level Security policies.
 - Production database operations, backups, least-privilege database roles, deployment migration orchestration, CI or telemetry.
 
@@ -40,14 +45,17 @@ This document covers local setup, configuration, pool usage, migrations, the cor
 | `internal/platform/database/config.go` | `LoadConfig`, `Config.Validate`, `Config.Redact`. Parses `SETU_DATABASE_*` variables and rejects invalid URLs or pool settings. |
 | `internal/platform/database/database.go` | `New(ctx, cfg)` builds a `*pgxpool.Pool`, applies pool settings, pings the database and returns it. `poolConfig` is shared with tests. |
 | `internal/platform/database/migrate.go` | `NewMigrator(cfg, dir)` wires golang-migrate with the `pgx5` database driver and `file://` source. |
+| `cmd/api/main.go` | Loads HTTP/auth/database config, opens and pings the pool, constructs the auth service and HTTP server, closes the pool on shutdown. |
+| `internal/auth/` | Password hashing, opaque token generation, validation, auth/session service, rate limiter, config and email sender boundary. |
 | `cmd/migrate/main.go` | Explicit migration CLI: `up`, `down`, `version`, `force`. |
-| `migrations/` | Versioned `.up.sql` / `.down.sql` files. |
+| `migrations/` | Versioned `.up.sql` / `.down.sql` files (versions 1–3). |
 | `compose.yaml` | Local PostgreSQL 18 container for development only. |
 | `.env.example` | Placeholder local credentials and connection URL. Copy to `.env` (ignored by Git). |
 | `internal/platform/database/database_integration_test.go` | Opt-in pool, connectivity and migration-discovery integration tests. |
 | `internal/platform/database/schema_integration_test.go` | Opt-in migration, catalog, constraint, ownership, multi-organisation and composite-FK integration tests. |
+| `internal/platform/database/auth_integration_test.go` | Opt-in auth/session lifecycle, concurrency, schema-constraint and end-to-end HTTP auth flow integration tests. |
 
-The migration CLI is separate from the API binary. `cmd/api` does not import `internal/platform/database`, so its dependency footprint and startup behaviour are unchanged.
+The migration CLI is separate from the API binary: `cmd/api` imports `internal/platform/database` for the connection pool and opens it at startup, but never runs migrations.
 
 ---
 
@@ -115,48 +123,29 @@ Notes:
 - Error messages never include the connection URL or embedded password. `Config.Redact` also replaces them in errors returned by the migrator and CLI.
 - Optional connection URL parameters (for example `sslmode=disable` for local development or `connect_timeout=3`) are passed through to `pgx`. When the URL has no `connect_timeout`, pool construction uses a 5-second connect timeout.
 
+Authentication-specific settings are loaded by `internal/auth` (`SETU_ENV`, `SETU_AUTH_COOKIE_NAME`, `SETU_AUTH_COOKIE_DOMAIN`, `SETU_AUTH_COOKIE_SECURE`, `SETU_AUTH_SESSION_TTL`, `SETU_AUTH_VERIFICATION_TTL`, `SETU_AUTH_DEV_EMAIL_DIR`) and are listed in [../README.md](../README.md#configuration). Defaults are production-safe: `SETU_ENV=production`, secure cookies required, development outbox rejected, 24h session and verification TTLs. The session TTL controls both database session expiry (`user_sessions.expires_at`) and cookie expiry; the verification TTL controls `email_verification_tokens.expires_at`.
+
 ---
 
-## 5. Pool usage (future API/worker code)
+## 5. Pool usage
 
-The pool constructor is ready for future use but is not called by `cmd/api` today. The intended lifecycle is: load config once at startup, construct the pool with a bounded context, keep it for the process lifetime, and close it during graceful shutdown.
+`cmd/api` uses the pool lifecycle directly: it loads database config once at startup, calls `database.New(ctx, dbCfg)` with the signal-aware process context, closes the pool with `defer pool.Close()`, and exits with a redacted error if configuration or connectivity fails. The pool is shared by the auth service for the life of the process. Migrations are never run here.
 
 ```go
-package main
-
-import (
-	"context"
-	"fmt"
-	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"example.com/setu/internal/platform/database"
-)
-
-func openDatabase(ctx context.Context) (*pgxpool.Pool, error) {
-	cfg, err := database.LoadConfig()
-	if err != nil {
-		return nil, fmt.Errorf("load database config: %w", err)
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	pool, err := database.New(ctx, cfg)
-	if err != nil {
-		return nil, fmt.Errorf("connect database: %w", err)
-	}
-	return pool, nil
+cfg, err := database.LoadConfig()
+if err != nil {
+    return fmt.Errorf("load database config: %w", err)
 }
-
-// In a long-lived process:
-//   pool, err := openDatabase(ctx)
-//   ...
-//   defer pool.Close() // or close during orderly shutdown
+pool, err := database.New(ctx, cfg)
+if err != nil {
+    return fmt.Errorf("connect database: %s", cfg.Redact(err.Error()))
+}
+defer pool.Close()
 ```
 
 `database.New` validates the configuration, creates the `pgxpool`, applies `MaxConns`, `MinConns` and `MaxConnLifetime`, pings to verify connectivity, and closes the pool before returning an error if anything fails. The caller owns the pool and must call `Close()` once. Pools are safe for concurrent use.
+
+Auth queries use parameterised SQL only (`$1`, `$2`, …) and rely on the indexes listed below for session lookup (`token_hash`), active-session revocation by user (`user_id` partial index), verification-token lookup (`token_hash`), and per-user token maintenance.
 
 ---
 
@@ -169,7 +158,9 @@ migrations/
 ├── 000001_baseline.up.sql
 ├── 000001_baseline.down.sql
 ├── 000002_identity_and_organisations.up.sql
-└── 000002_identity_and_organisations.down.sql
+├── 000002_identity_and_organisations.down.sql
+├── 000003_authentication.up.sql
+└── 000003_authentication.down.sql
 ```
 
 - File names use `<sequence>_<description>.up.sql` and `.down.sql`.
@@ -193,7 +184,7 @@ go run ./cmd/migrate -path DIR up # use a migration directory other than ./migra
 
 `force -1` clears the recorded version (recovery only). `up` prints `no change` when there is nothing pending. A failed migration leaves the database marked dirty; subsequent `up`/`down` runs refuse until the cause is fixed and the version is forced back to the last good state.
 
-With both migrations applied the version is `2`. Rolling back `000002` with `down 1` returns to version `1` and removes only the tables, indexes, triggers and function introduced by `000002`; `schema_migrations` and the baseline version remain. Reapplying with `up` succeeds.
+With all three migrations applied the version is `3`. Rolling back `000003` with `down 1` returns to version `2` and drops only `email_verification_tokens` and `user_sessions` (no `CASCADE`); rolling back again returns to version `1` and removes only the objects introduced by `000002`. `schema_migrations` and the baseline version remain, and reapplying with `up` succeeds.
 
 ### Why the baseline creates no tables
 
@@ -215,6 +206,18 @@ Down migration:
 - Drops `organisation_memberships`, `organisations`, `users` (in that order), then drops `setu_assert_organisation_has_active_owner()`.
 - Does **not** use `CASCADE`: if an unexpected dependent object exists, rollback fails instead of silently dropping unrelated objects. Dropping the tables removes their indexes and triggers automatically.
 
+### Summary of `000003_authentication`
+
+Up migration:
+
+- Creates `user_sessions` and `email_verification_tokens` with PostgreSQL 18 native `uuidv7()` primary keys, hash-length/expiry/timestamp/revocation/consumption checks, restrictive `ON DELETE RESTRICT` foreign keys to `users`, lookup indexes and the partial unique index `email_verification_tokens_one_unconsumed_per_user_idx` (`WHERE consumed_at IS NULL`).
+- Does not create extensions or seed data. It does not alter `users`; registration uses the existing nullable `password_hash` column for Argon2id PHC hashes.
+- Raw session, CSRF and verification tokens are never stored; only 32-byte SHA-256 hashes are persisted.
+
+Down migration:
+
+- Drops `email_verification_tokens` first, then `user_sessions`, without `CASCADE`. Existing data in those tables is lost deliberately. It leaves all `users`/`organisations` tables intact.
+
 ### Down migrations and data loss
 
 `down` runs the matching `.down.sql` files. On a database with real data this can destroy data; use it deliberately and never point `SETU_DATABASE_URL` at a shared or production database when rolling back. `down 2` with only one migration applied rolls back that migration and then reports `limit 1 short` (golang-migrate behaviour).
@@ -223,15 +226,17 @@ Down migration:
 
 ## 7. Schema
 
-The core schema is created by migration `000002_identity_and_organisations` and requires PostgreSQL 18+ (`uuidv7()`).
+The schema is created by migrations `000002_identity_and_organisations` (identity/organisation tables) and `000003_authentication` (session and verification-token tables). It requires PostgreSQL 18+ (`uuidv7()`).
 
 ### 7.1 Relationships overview
 
 ```text
 users (global identity) 1 ───< organisation_memberships >─── 1 organisations (tenant)
-                                      │
-                                      └── UNIQUE (organisation_id, user_id)
-                                          UNIQUE (organisation_id, id)  ← tenant composite anchor
+    │                                 │
+    │                                 └── UNIQUE (organisation_id, user_id)
+    │                                     UNIQUE (organisation_id, id)  ← tenant composite anchor
+    ├──< user_sessions (opaque sessions; hashes only)
+    └──< email_verification_tokens (single-use, hashed; ≤1 unconsumed per user)
 
 future tenant-owned tables:
   organisation_id uuid NOT NULL REFERENCES organisations (id)
@@ -239,10 +244,10 @@ future tenant-owned tables:
 ```
 
 - A user is a **global identity** and is not tied to a single organisation; there is no `organisation_id` column on `users`.
-- An organisation can have many users; a user can belong to many organisations.
-- Role and status are stored on `organisation_memberships`, so the same user can be `owner` of one organisation and `admin` or `member` in another.
-- A user can have at most one membership per organisation.
-- The schema stores roles/statuses but implements no authentication, session, invitation, permission or RBAC logic.
+- An organisation can have many users; a user can belong to many organisations. Role and status are stored on `organisation_memberships`.
+- A user can have many sessions over time and multiple concurrently active sessions; each session belongs to one user. Sessions carry no organisation or role context.
+- A user can have many historic verification-token rows, but at most one unconsumed token at a time (partial unique index).
+- Authentication/session logic is implemented in `internal/auth`; organisation membership APIs, invitations, permission checks and RBAC are not implemented.
 
 ### 7.2 Allowed values
 
@@ -253,7 +258,7 @@ future tenant-owned tables:
 | `organisation_memberships.role` | `owner`, `admin`, `member` | None | Must be supplied explicitly. No functional permissions are derived yet. |
 | `organisation_memberships.status` | `active`, `invited`, `suspended` | None | Must be supplied explicitly. Only `active` owners satisfy the ownership invariant. |
 
-Transitions between allowed values are not restricted by the database beyond the active-owner invariant, timestamp checks and `pending_verification`/`email_verified_at` rule. Invitation tokens, email delivery and password hashing are not implemented.
+Transitions between allowed values are not restricted by the database beyond the active-owner invariant, timestamp checks and the `pending_verification`/`email_verified_at` rule. Application authentication enforces that only `active` users with `email_verified_at IS NOT NULL` can log in or use sessions: registration creates `pending_verification`; successful email verification sets `active` and `email_verified_at`; `suspended`/`disabled` users are rejected at login (after password verification) and existing sessions are rejected on subsequent requests. Invitation tokens and organisation role permissions remain unimplemented.
 
 ### 7.3 Tables
 
@@ -264,7 +269,7 @@ Transitions between allowed values are not restricted by the database beyond the
 | `id` | `uuid` | `NOT NULL`, default `uuidv7()` | Primary key. UUID version 7. |
 | `email` | `text` | `NOT NULL` | `users_email_check`: no leading/trailing whitespace (`email = btrim(email)`), at most 254 characters, shape `local@domain` via `^[^[:space:]@]+@[^[:space:]@]+$`. Stored **as supplied** (case preserved). |
 | `display_name` | `text` | `NOT NULL` | `users_display_name_check`: `btrim(display_name) <> ''`. Not unique. |
-| `password_hash` | `text` | Nullable | `users_password_hash_check`: `NULL` or non-empty. Stores only a future password hash; authentication is not implemented and plaintext passwords must never be stored. |
+| `password_hash` | `text` | Nullable | `users_password_hash_check`: `NULL` or non-empty. Registration writes an Argon2id PHC hash (`$argon2id$v=19$m=65536,t=3,p=2$...`). Nullable remains for schema compatibility with pre-P1.1c rows; login treats `NULL` as invalid credentials. Plaintext passwords are never stored. |
 | `status` | `text` | `NOT NULL`, default `'pending_verification'` | `users_status_check` (allowed values above). `users_pending_verification_check`: `pending_verification` requires `email_verified_at IS NULL`. |
 | `email_verified_at` | `timestamptz` | Nullable | `users_email_verified_at_check`: `NULL` or `>= created_at`. |
 | `created_at` | `timestamptz` | `NOT NULL`, default `now()` | |
@@ -313,12 +318,61 @@ Indexes:
 - `organisation_memberships_active_owners_idx` on `(organisation_id)` `WHERE role = 'owner' AND status = 'active'` — supports ownership checks and owner lookups.
 - The unique constraint indexes on `(organisation_id, user_id)`, `(organisation_id, id)` and the primary key on `(id)` also serve lookups (the composite indexes cover leading `organisation_id` lookups).
 
+#### `user_sessions` — opaque sessions
+
+Created by migration `000003_authentication`. A session is a server-side record keyed by the SHA-256 hash of an opaque session token; the raw token exists only in the client cookie.
+
+| Column | Type | Null / default | Rules |
+| --- | --- | --- | --- |
+| `id` | `uuid` | `NOT NULL`, default `uuidv7()` | Primary key. UUID version 7. |
+| `user_id` | `uuid` | `NOT NULL` | FK `user_sessions_user_id_fkey` → `users(id)` `ON DELETE RESTRICT`. |
+| `token_hash` | `bytea` | `NOT NULL` | SHA-256 of the raw session token; `user_sessions_token_hash_check` requires `octet_length = 32`; unique constraint `user_sessions_token_hash_key`. Raw token never stored. |
+| `csrf_token_hash` | `bytea` | `NOT NULL` | SHA-256 of the session-bound CSRF token; `user_sessions_csrf_token_hash_check` requires `octet_length = 32`. Raw CSRF token never stored. |
+| `created_at` | `timestamptz` | `NOT NULL`, default `now()` | |
+| `expires_at` | `timestamptz` | `NOT NULL` | Absolute expiry; `user_sessions_expiry_check`: `expires_at > created_at`. |
+| `last_used_at` | `timestamptz` | `NOT NULL`, default `now()` | `user_sessions_last_used_at_check`: `last_used_at >= created_at`. Updated at most once per 5 minutes using database `now()`. |
+| `revoked_at` | `timestamptz` | Nullable | `user_sessions_revoked_at_check`: `NULL` or `>= created_at`. Set on logout or revoke-all. |
+
+Indexes/constraints: primary key; unique `user_sessions_token_hash_key` on `(token_hash)` (session lookup); partial index `user_sessions_user_id_active_idx` on `(user_id) WHERE revoked_at IS NULL` (active session revocation/lookup). The unique constraint's index also enforces token-hash uniqueness.
+
+Lifecycle:
+
+- On successful login (active, verified user), the service generates a 32-byte random session token and a separate 32-byte random CSRF token (base64url, 43 characters), stores only their SHA-256 hashes, and sets `expires_at = now() + session TTL` (default 24h). Raw tokens are returned only via cookies.
+- Every authenticated request looks up `token_hash`, requires `revoked_at IS NULL`, `expires_at > now()`, and a user with `status = 'active'` and non-null `email_verified_at`. Expired or revoked sessions are rejected but not deleted automatically.
+- If `last_used_at` is older than 5 minutes, authentication updates it to database `now()` (guarded so concurrent requests do not write more often than the throttle); recent requests do not write.
+- Logout sets `revoked_at = now()` for that session only. `RevokeAllSessions` updates all `revoked_at IS NULL` rows for a user (internal service capability; no HTTP endpoint yet).
+- The schema permits a user to have multiple active sessions. Sessions have no organisation/role columns.
+
+#### `email_verification_tokens` — email verification tokens
+
+Created by migration `000003_authentication`. A row represents a single-use, time-limited email verification token, stored only as a hash.
+
+| Column | Type | Null / default | Rules |
+| --- | --- | --- | --- |
+| `id` | `uuid` | `NOT NULL`, default `uuidv7()` | Primary key. UUID version 7. |
+| `user_id` | `uuid` | `NOT NULL` | FK `email_verification_tokens_user_id_fkey` → `users(id)` `ON DELETE RESTRICT`. |
+| `token_hash` | `bytea` | `NOT NULL` | SHA-256 of raw verification token; `email_verification_tokens_token_hash_check` requires `octet_length = 32`; unique constraint `email_verification_tokens_token_hash_key`. |
+| `created_at` | `timestamptz` | `NOT NULL`, default `now()` | |
+| `expires_at` | `timestamptz` | `NOT NULL` | `email_verification_tokens_expiry_check`: `expires_at > created_at`. |
+| `consumed_at` | `timestamptz` | Nullable | `email_verification_tokens_consumed_at_check`: `NULL` or `>= created_at`. Set when verification succeeds. |
+
+Indexes/constraints: primary key; unique `email_verification_tokens_token_hash_key` on `(token_hash)`; index `email_verification_tokens_user_id_idx` on `(user_id)`; partial unique index `email_verification_tokens_one_unconsumed_per_user_idx` on `(user_id) WHERE consumed_at IS NULL` enforcing **at most one unconsumed token per user**.
+
+Lifecycle and policy:
+
+- **Issuance:** registration creates a `pending_verification` user and a token (32 random bytes base64url, 43 chars; only SHA-256 hash stored) in the same transaction, with `expires_at = now() + verification TTL` (default 24h). Delivery is via the `EmailSender` boundary; production has no provider yet.
+- **Verification:** the service hashes the submitted token, finds a row matching `token_hash` with `consumed_at IS NULL` and `expires_at > now()`, locks the owning user row (`FOR UPDATE`), marks the token consumed, and sets the user to `active` with `email_verified_at = now()` only if the user is still `pending_verification` with `email_verified_at IS NULL`. Token consumption and activation commit atomically; concurrent attempts with the same token succeed exactly once and others get a generic invalid-token error.
+- **Failures:** unknown, previously consumed, expired or reissued tokens are rejected with the same `400` response. Invalid attempts do not consume a valid token. Expired unconsumed rows remain until superseded; they are never accepted.
+- **Reissue policy:** issuing a new token (`IssueEmailVerificationToken`, internal only; no HTTP resend endpoint) locks the pending user, deletes **all** prior unconsumed tokens for that user, inserts a new token and delivers it in the same transaction. Issuing is rejected for users who are not `pending_verification`/`email_verified_at IS NULL`. The partial unique index guarantees the one-unconsumed-token invariant even against concurrent issuance.
+- **Multiple registrations:** a duplicate case-insensitive registration succeeds silently for the caller (`202`) without creating a user, issuing a token, invalidating an existing token or sending email.
+
 ### 7.4 Email normalisation and uniqueness
 
 - **Storage:** the database does not lowercase, trim or otherwise rewrite `email`. The value is stored exactly as supplied (case preserved), and the check constraint rejects leading/trailing whitespace and malformed or over-long values.
 - **Uniqueness:** a unique index on `lower(email)` makes uniqueness case-insensitive: `Alice@Example.com`, `alice@example.com` and `ALICE@EXAMPLE.COM` collide. This is based on the database collation.
-- **Future application layer:** registration/profile APIs (not implemented) should trim input and validate before inserting, and must not silently rewrite a user-visible email without documenting it. No provider-specific canonicalisation (for example dot-stripping or plus-tag removal) is attempted, and email ownership is not verified until verification delivery exists in a later checkpoint.
-- If a future application decides to canonicalise stored emails, change the storage rule deliberately in a migration/documentation update rather than relying on implicit rewriting.
+- **Application layer (P1.1c):** registration and login trim surrounding whitespace and validate shape/length before querying or inserting, preserving the trimmed case in the stored value. Login and duplicate-registration checks match case-insensitively via `lower(email)`. No provider-specific canonicalisation (for example dot-stripping or plus-tag removal) is attempted.
+- **Verification:** email ownership is established by the single-use verification token flow (`email_verification_tokens`) before an account becomes `active`. Delivery goes through `EmailSender`; the only non-default implementation is a development-only file outbox, and no production provider exists yet.
+- If the application later decides to canonicalise stored emails, change the storage rule deliberately in a migration/documentation update rather than relying on implicit rewriting.
 
 ### 7.5 Organisation slug strategy
 
@@ -330,7 +384,7 @@ Indexes:
 
 ### 7.6 UUID strategy
 
-- All three tables use `id uuid PRIMARY KEY DEFAULT uuidv7()`.
+- All five tables (`users`, `organisations`, `organisation_memberships`, `user_sessions`, `email_verification_tokens`) use `id uuid PRIMARY KEY DEFAULT uuidv7()`.
 - `uuidv7()` is PostgreSQL 18's built-in time-ordered UUID generator. No extension (such as `pgcrypto` or `uuid-ossp`) is required, so there are no extension ownership/installation concerns or rollback side effects.
 - No Go UUID package is introduced; insert paths omit `id` and let PostgreSQL generate it.
 - The migration requires PostgreSQL 18+; against an older server it fails on `uuidv7()`. The local Compose image is pinned to PostgreSQL 18.
@@ -374,18 +428,18 @@ Indexes:
 
 ### 7.9 Row Level Security decision
 
-RLS is **not enabled** in migration `000002`.
+RLS is **not enabled** in migrations `000002` or `000003`.
 
 **Why not now:**
 
-- There is no authentication or session context to derive the current organisation. Policies would need a session setting that nothing sets yet, or would effectively hard-code an auth model before P1.1c is designed.
+- P1.1c authentication resolves a session only to a global user; it does not select an organisation or membership, so there is still no current-organisation context to derive. Policies would need a session setting that nothing sets yet.
 - There are no least-privilege application/worker database roles; the owner role bypasses RLS unless `FORCE ROW LEVEL SECURITY` is used, so enabling policies now would provide little real protection while adding complexity to migrations and tests.
 - No tenant-owned business tables with organisation-scoped data exist yet.
 
 **Expected future direction (planned, not implemented):**
 
-- Revisit alongside authentication/session management (P1.1c). Introduce separate migration, application and worker roles with least privilege (application/worker without `BYPASSRLS`).
-- Set the organisation context per transaction (for example a transaction-local setting such as `app.current_organisation_id` set with `SET LOCAL`) from the authenticated membership.
+- Introduce separate migration, application and worker roles with least privilege (application/worker without `BYPASSRLS`).
+- Introduce the organisation/membership context in authentication and set it per transaction (for example a transaction-local setting such as `app.current_organisation_id` set with `SET LOCAL`).
 - Add `USING` and `WITH CHECK` policies on tenant-owned tables; evaluate `FORCE ROW LEVEL SECURITY` for table owners; ensure trigger functions and background jobs operate correctly under policy.
 - Keep application-level organisation scoping and composite foreign keys as defence in depth; RLS is an additional safety net, not a replacement for authorisation or scoped repositories.
 - Add cross-tenant isolation tests for every tenant-owned resource before claiming tenant isolation is complete.
@@ -396,12 +450,14 @@ RLS is **not enabled** in migration `000002`.
 | --- | --- | --- |
 | Delete a membership (non-owner or when another active owner remains) | Allowed | Does not affect the global user or other organisations. |
 | Delete the sole active owner membership | Rejected (`check_violation`, SQLSTATE `23514`) | Ownership invariant via deferred trigger. Transfer ownership or delete the organisation with its memberships in the same transaction first. |
+| Delete a user with sessions or verification tokens | Rejected (FK `RESTRICT`, SQLSTATE `23001`) | Deleting a global user requires first deleting its `user_sessions` and `email_verification_tokens` rows; auth records never cascade silently. |
 | Delete a user with memberships | Rejected (FK `RESTRICT`, SQLSTATE `23001`) | Global user deletion never cascades into memberships or organisation data. Remove memberships (respecting owner invariant) before deleting the user. |
+| Delete a user after removing all auth records and memberships | Allowed | Remaining organisations must still satisfy the active-owner invariant. |
 | Delete an organisation with memberships | Rejected (FK `RESTRICT`, SQLSTATE `23001`) | Delete all memberships and the organisation in the same transaction (deleting the last owner membership alone is rejected). Future tenant-owned child rows must also be handled explicitly. |
 | Delete an organisation together with all its memberships in one transaction | Allowed | Global user accounts remain; deferred owner trigger sees the organisation is gone. Integration test verifies this. |
 | Delete a user after removing all memberships | Allowed | Remaining organisations must still satisfy the active-owner invariant. |
 
-No foreign key uses `ON DELETE CASCADE` or `SET NULL`. The deliberate decision is to prevent deleting a global user from cascading into organisation data or deleting an organisation's memberships silently; future tenant-owned tables must also choose explicit delete/archive behaviour and document it.
+No foreign key uses `ON DELETE CASCADE` or `SET NULL`. The deliberate decision is to prevent deleting a global user from cascading into organisation data, auth records or an organisation's memberships silently; future tenant-owned tables must also choose explicit delete/archive behaviour and document it.
 
 ### 7.11 Integrity guarantees vs known limitations
 
@@ -411,16 +467,21 @@ No foreign key uses `ON DELETE CASCADE` or `SET NULL`. The deliberate decision i
 - Case-insensitive email uniqueness while preserving stored case; email shape/length and no surrounding whitespace.
 - Allowed values for user status, organisation status, membership role and membership status.
 - Membership references existing user and organisation; unique membership per `(organisation_id, user_id)`; composite unique anchor `(organisation_id, id)`.
-- UUIDv7 primary key generation for all three tables.
-- Timestamp ordering checks (`email_verified_at >= created_at`, `updated_at >= created_at`) and `pending_verification` requiring `email_verified_at IS NULL`.
+- UUIDv7 primary key generation for all five tables.
+- Timestamp ordering checks (`email_verified_at >= created_at`, `updated_at >= created_at`, session/verification expiry and usage timestamps) and `pending_verification` requiring `email_verified_at IS NULL`.
 - At least one active owner per organisation at commit (including concurrent last-owner demotion serialisation).
 - Restrictive foreign keys with no cascading deletes; composite foreign key rejects cross-organisation references (verified with a probe table).
-- Rollback of `000002` removes only its own objects and leaves the baseline version intact; reapply succeeds.
+- Auth tables: 32-byte hash length checks for session/CSRF/verification hashes, unique token hashes, at most one unconsumed verification token per user, session expiry/revocation/last-used ordering checks, and verification-token expiry/consumption checks.
+- Auth service semantics verified by integration tests: Argon2id hashes stored and verifiable; pending accounts inactive; single-use atomic verification under concurrency; reissue invalidation; session hashes stored, expiry/revocation/status enforced; throttled `last_used_at`; CSRF session binding; concurrent revocation.
+- Rollback of `000003` then `000002` removes only their own objects and preserves the baseline version; reapply succeeds.
 
 **Known limitations / deferred to later checkpoints:**
 
-- No authentication, password hashing, sessions, refresh tokens, email verification delivery, OAuth, invitations, organisation creation/switch APIs or permission engine. `password_hash` is unpopulated by this checkpoint.
-- No Go domain types, repositories, services, validation or error mapping; database constraints are authoritative. Future Go constants (roles/statuses) should be kept aligned with and tested against these SQL checks rather than duplicating validation silently.
+- No production email delivery provider (development file outbox only; `UnavailableSender` causes registration `503`). No verification-resend HTTP endpoint, password reset, refresh tokens, OAuth, invitations, organisation creation/switch APIs or permission engine. Rate limits are in-process only.
+- Sessions are global-user sessions; there is no organisation context, tenant-scoped repositories or RLS enforcement.
+- Database constraints are authoritative for storage; Go validation duplicates some rules for client errors (email shape/case-insensitive uniqueness, password length, pending/verified status). Future Go constants (roles/statuses) should be kept aligned with and tested against SQL checks.
+- Token expiry/revocation is evaluated by the application (`expires_at > now()`, `revoked_at IS NULL`); expired/revoked rows are retained for audit/history and are not automatically purged. No cleanup job exists.
+- Verification token rows are retained after consumption; reissuing deletes only unconsumed rows. Changing the policy would require updating the service and tests together.
 - `updated_at` is not auto-updated; future writes must set it.
 - Status/role transitions are not audited or history-tracked; no audit table, soft delete or archival.
 - No RLS policies, least-privilege roles or tenant-scoped repositories; tenant isolation is **not complete** beyond the constraints/anchor above.
@@ -428,7 +489,8 @@ No foreign key uses `ON DELETE CASCADE` or `SET NULL`. The deliberate decision i
 - Organisation deletion/membership cleanup is intentionally transactionally explicit; no cascading deletes by design.
 - PostgreSQL 18+ is required for `uuidv7()`; no compatibility fallback for older versions.
 - No production operations: backups/PITR, encryption at rest, TLS requirements, monitoring, CI or deployment automation. Local Compose credentials are development-only.
-- Email canonicalisation is limited to case-insensitive uniqueness/shape checks; slug reserved words are not blocked yet.
+- Email canonicalisation is limited to trim + case-insensitive uniqueness/shape checks; slug reserved words are not blocked yet.
+- Auth lifecycle is not audited: no login/logout/revocation audit table, account lockout, anomaly detection or session listing/management endpoints. `last_used_at` has 5-minute granularity by design.
 
 ---
 
@@ -440,11 +502,18 @@ No foreign key uses `ON DELETE CASCADE` or `SET NULL`. The deliberate decision i
 go test ./...
 ```
 
-Unit tests cover environment parsing, defaults and overrides, invalid/missing configuration, credential redaction, pool configuration, pool failure handling without a database, migrator validation and CLI argument parsing. Integration tests are excluded by default via the `integration` build tag.
+Unit tests cover environment parsing, defaults and overrides, invalid/missing configuration, credential redaction, pool configuration, pool failure handling without a database, migrator validation and CLI argument parsing, Argon2id hashing/verification and parameter decoding, token generation/hashing, auth input validation, auth configuration, rate limiting, email outbox behaviour and HTTP auth handlers/middleware/cookies/CSRF/error mapping. Integration tests are excluded by default via the `integration` build tag.
+
+Race-enabled unit tests and integration-tagged vet:
+
+```sh
+go test -race -count=1 ./...
+go vet -tags integration ./...
+```
 
 ### Integration tests
 
-Integration tests live in `internal/platform/database/database_integration_test.go` and `internal/platform/database/schema_integration_test.go` and are opt-in. They require a disposable PostgreSQL 18 database whose name ends in `_test`:
+Integration tests live in `internal/platform/database/database_integration_test.go`, `schema_integration_test.go` and `auth_integration_test.go` and are opt-in. They require a disposable PostgreSQL 18 database whose name ends in `_test`:
 
 ```sh
 psql "postgres://setu:replace-with-local-password@localhost:5432/setu?sslmode=disable" -c "CREATE DATABASE setu_test;"
@@ -457,13 +526,13 @@ Safety properties:
 
 - If `SETU_TEST_DATABASE_URL` is unset, integration tests skip; they never read `SETU_DATABASE_URL`.
 - If the URL's database name does not end in `_test`, the tests fail immediately without connecting.
-- Tests reset and drop only the objects created by the tests (the three core tables, their indexes/triggers/function, `schema_migrations` and temporary probe tables `setu_migration_probe`, `setu_rollback_canary`, `setu_tenant_probe`). They do not drop unrelated objects.
+- Tests reset and drop only the objects created by the tests (all five migrated tables, their indexes/constraints/triggers/function, `schema_migrations` and temporary probe tables `setu_migration_probe`, `setu_rollback_canary`, `setu_tenant_probe`). They do not drop unrelated objects. Do not run integration packages in parallel against the same test database because each test resets the schema.
 - Use only disposable local test databases and throwaway credentials. Never point `SETU_TEST_DATABASE_URL` at a shared, staging or production database.
 
 Coverage:
 
 - **Pool and migrations:** pool construction/settings/ping/close, failure on missing database without password leakage, migration discovery/execution/rollback using the real `migrations/` directory and a temporary probe migration.
-- **Schema catalog (`000002`):** migration applies at version 2; all three tables, required columns, primary/unique/check/foreign-key constraints, restrictive delete action, indexes (including the `lower(email)` unique index and partial active-owners index), trigger function and deferred triggers exist. Rolling back `000002` removes those objects, leaves `schema_migrations` at version 1, and reapplying restores them; full rollback/reapply also succeeds.
+- **Schema catalog (`000002` and `000003`):** migrations apply at version 3; all five tables, required columns, primary/unique/check/foreign-key constraints, restrictive delete actions, indexes (including the `lower(email)` unique index, partial active-owners index, auth token indexes/partial unique unconsumed index), trigger function and deferred triggers exist. Rolling back `000003` removes only its two tables at version 2; rolling back `000002` leaves `schema_migrations` at version 1 and reapplying restores all objects.
 - **User integrity:** duplicate email rejected (exact and case variations), email case preserved, email shape/length/whitespace checks, display name/password hash/status/timestamp/verification-state checks, UUIDv7 IDs.
 - **Organisation integrity:** duplicate slug rejected, slug format checks, non-unique names, status/timestamp checks, organisation without an active owner rejected at commit.
 - **Membership integrity:** duplicate membership rejected, nonexistent user/organisation rejected, invalid role/status rejected, required explicit role/status rejected, timestamp check, rejection of demoting/suspending/deleting the last active owner.
@@ -471,6 +540,11 @@ Coverage:
 - **Multi-organisation:** one user in multiple organisations, multiple users in one organisation, different roles per organisation, same role across organisations, membership updates/removals isolated per organisation.
 - **Ownership invariant:** invited/suspended owners and active non-owners do not count; ownership transfer succeeds; concurrent last-owner demotion lets exactly one transaction commit and leaves one active owner.
 - **Tenant composite FK:** a temporary representative tenant-owned table using `(organisation_id, membership_id) REFERENCES organisation_memberships (organisation_id, id)` accepts same-organisation references and rejects cross-organisation references (SQLSTATE `23503`) and referenced membership deletion (RESTRICT, SQLSTATE `23001`).
+- **Auth schema constraints (`000003`):** 32-byte hash length checks, unique session/verification token hashes, session expiry/revocation checks, verification-token expiry/consumption checks, restrictive user foreign keys (including rejecting user deletion while sessions/tokens exist), and at most one unconsumed verification token per user (partial unique index, including concurrent-like duplicate attempts).
+- **Registration:** trim/case preservation, Argon2id hash storage/verification, pending-verification state, single hashed unconsumed verification token, no sessions or organisations created, case-insensitive duplicate registration is silent/no-op, validation failures create nothing, unavailable email sender creates nothing.
+- **Email verification lifecycle:** valid token activates once and is marked consumed; reuse/unknown/empty tokens rejected; invalid attempts do not consume valid tokens; expired tokens rejected without activation/consumption; internal reissue invalidates prior unconsumed tokens and enforces one unconsumed token; active accounts cannot be reissued; concurrent verification succeeds exactly once (race-enabled integration run).
+- **Login and sessions:** validation vs credential errors; unknown user/wrong password share `ErrInvalidCredentials`; pending/suspended/disabled rejected only after valid password; each login creates distinct raw tokens and stores only SHA-256 hashes of session and CSRF tokens; `Authenticate` resolves minimal identity, rejects tampered/missing/expired/revoked sessions and suspended/disabled users; `last_used_at` writes throttle to 5 minutes; CSRF pair/session binding validation; logout revokes one session and preserves others; `RevokeAllSessions` revokes remaining sessions and tests concurrent revoke/authenticate/logout behaviour.
+- **End-to-end HTTP auth flow:** runs the real service through `httpserver` handlers and asserts register/duplicate/verify/login/`/me`/logout statuses and bodies, cookie attributes (`HttpOnly`, `Secure`, `SameSite=Lax`, CSRF cookie readable), absence of tokens in JSON, `Cache-Control: no-store`, CSRF-protected logout, cleared cookies, rejected expired cookies and suspended accounts, and that captured logs contain no passwords or raw session/CSRF/verification tokens.
 
 Drop the test database when finished (or remove the local Compose volume with `docker compose down -v`):
 
@@ -493,7 +567,7 @@ psql "postgres://setu:replace-with-local-password@localhost:5432/setu?sslmode=di
 | `migrations directory: stat ... no such file` | Run from the repository root or pass `-path` pointing at your migrations directory. |
 | `function uuidv7() does not exist` | The server is older than PostgreSQL 18. Use PostgreSQL 18+ (local Compose is pinned to 18). |
 | `organisation <uuid> must have at least one active owner` (SQLSTATE `23514`) | Creating an organisation without an active owner at commit, or demoting/suspending/deleting the last active owner. Insert the organisation and initial `owner`/`active` membership in one transaction; transfer ownership before demoting/removing the old owner. |
-| `violates RESTRICT setting of foreign key constraint ...` (SQLSTATE `23001`) | Deleting a user or organisation that still has memberships. Remove memberships first (for an organisation, delete memberships and the organisation in the same transaction); do not expect cascading deletes. |
+| `violates RESTRICT setting of foreign key constraint ...` (SQLSTATE `23001`) | Deleting a user or organisation that still has memberships, or a user that still has sessions/verification tokens. Remove auth records/memberships first; for an organisation delete memberships and the organisation in the same transaction. Do not expect cascading deletes. |
 | `violates foreign key constraint ...` on membership insert/tenant reference (SQLSTATE `23503`) | Referenced user/organisation does not exist, or a composite `(organisation_id, parent_id)` pair belongs to another organisation. Use IDs from the same organisation. |
 | `violates unique constraint "organisation_memberships_organisation_id_user_id_key"` | The user is already a member of that organisation (including any role/status). Update the existing membership instead of inserting a duplicate. |
 | `violates unique constraint "users_email_lower_key"` | Another account already uses that email ignoring case. |
@@ -502,11 +576,17 @@ psql "postgres://setu:replace-with-local-password@localhost:5432/setu?sslmode=di
 | `migrate down: ... limit N short` | Requested rollback of more migrations than are applied. |
 | Integration tests show as skipped | Run with `-tags=integration` and set `SETU_TEST_DATABASE_URL`; the package summary looks the same as passing when all tests skip, so add `-v` to confirm. |
 | `SETU_TEST_DATABASE_URL must target a database whose name ends in _test` | The safety guard rejected the database name. Create and use a dedicated `*_test` database. |
+| API exits with `load database config: SETU_DATABASE_URL is required` | Export `SETU_DATABASE_URL`; `cmd/api` now requires PostgreSQL at startup (Go binaries do not load `.env`). |
+| `POST /api/v1/auth/register` returns `503 email delivery unavailable` | No email sender is configured. In local development set `SETU_AUTH_DEV_EMAIL_DIR` and `SETU_ENV=development`; production has no email provider yet. |
+| register/login returns `503 authentication temporarily unavailable` | The bounded Argon2id concurrency cap (4) is busy; retry shortly. |
+| login/register/verify returns `429` | In-process fixed-window rate limit hit; wait for `Retry-After` seconds. Restarting clears counters (single-process only). |
+| `POST /api/v1/auth/register` returns `202` but no user is created | The email already exists (case-insensitive); duplicates are intentionally silent and do not issue a new token or email. |
+| `401` on `/me` with a valid-looking cookie | Session may be expired or revoked, or the user may be suspended/disabled; sessions are also invalidated logically when user status is not `active` or email is unverified. |
 
 ---
 
 ## 10. Related
 
-- [README.md](../README.md) — project overview and development setup.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — target architecture, multi-tenancy, ownership invariant, RLS direction and planned schema.
+- [README.md](../README.md) — project overview, development setup, environment variables and auth endpoint references.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — implemented authentication/session design, target architecture, multi-tenancy, ownership invariant, RLS direction and planned schema.
 - [PRODUCT.md](PRODUCT.md) — product brief and discovery hypotheses.

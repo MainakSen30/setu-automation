@@ -1,6 +1,6 @@
 # Setu — Architecture Proposal
 
-**Status:** Proposal for the initial engineering foundation. Only the minimal Go API scaffold, the PostgreSQL foundation and the core identity/organisation database schema described in [Current state](#2-current-state-implemented) exist today; the API is not yet connected to PostgreSQL and authentication is not implemented. Everything else in this document is a proposed design, not implemented software.
+**Status:** Proposal for the initial engineering foundation. Only the implemented slice described in [Current state](#2-current-state-implemented) exists today: a Go API backed by PostgreSQL, the identity/organisation schema, and P1.1c email/password authentication with opaque sessions and email verification tokens. Organisation APIs, tenant-scoped data access, Row Level Security, workflow execution and the rest of the design below are proposed, not implemented.
 
 **Related documents:** [README.md](../README.md) · [docs/PRODUCT.md](PRODUCT.md)
 
@@ -29,38 +29,60 @@ The repository currently contains a minimal, runnable Go API:
 
 | Component | Location | Responsibility today |
 | --- | --- | --- |
-| API entry point | `cmd/api/main.go` | Loads configuration, wires the logger and HTTP server, listens for `SIGINT`/`SIGTERM`, runs graceful shutdown. Does not import the database package or require database configuration. |
-| Configuration | `internal/config` | Loads and validates `SETU_HTTP_ADDR` (default `:8090`). |
-| HTTP server | `internal/httpserver` | Chi router, request ID, structured request logging, panic recovery, JSON error responses, `GET /health`, server timeouts, graceful shutdown. |
+| API entry point | `cmd/api/main.go` | Loads HTTP, auth and database configuration, opens and pings the PostgreSQL pool, selects the email sender, wires the auth service and HTTP server, listens for `SIGINT`/`SIGTERM`, runs graceful shutdown and closes the pool. |
+| Configuration | `internal/config`, `internal/auth` | Loads and validates `SETU_HTTP_ADDR` (default `:8090`) and the `SETU_ENV` / `SETU_AUTH_*` authentication settings. |
+| HTTP server | `internal/httpserver` | Chi router, request ID, structured request logging, panic recovery, JSON error responses, `GET /health`, auth endpoints, authentication/CSRF middleware, in-process rate limiters, server timeouts, graceful shutdown. |
+| Authentication | `internal/auth` | Argon2id password hashing, 256-bit opaque token generation, registration/verification/login/session/revocation service, cookie/CSRF config and email sender boundary. |
 | Platform | `internal/platform` | Structured JSON logger built on `log/slog`. |
 | Database foundation | `internal/platform/database` | Environment-driven PostgreSQL config and validation (`SETU_DATABASE_URL`, pool size and connection lifetime; credentials redacted from errors), `pgxpool` construction with ping-on-connect and clean `Close`, and migrator wiring. |
 | Migration CLI | `cmd/migrate` | Explicit `up [N]`, `down N`, `version` and `force VERSION` commands using golang-migrate. Never run on API startup. |
-| Migrations | `migrations/` | Versioned `.up.sql` / `.down.sql` files. Baseline `000001_baseline` intentionally creates no schema objects. `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships` with constraints, indexes, restrictive foreign keys and owner-invariant triggers. |
+| Migrations | `migrations/` | Versioned `.up.sql` / `.down.sql` files. `000001_baseline` creates no objects; `000002_identity_and_organisations` creates `users`, `organisations`, `organisation_memberships`; `000003_authentication` creates `user_sessions` and `email_verification_tokens`. |
 | Local database | `compose.yaml`, `.env.example` | PostgreSQL 18 container with a named data volume and placeholder credentials for local development only. |
 
-Explicitly **not present**: authentication, sessions, registration/login/invitation endpoints, tenant-scoped repositories or application services, Row Level Security policies, database wiring in the API, business-domain tables (connections, credentials, workflows, triggers, executions, outbox, audit), Redis, queues, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
+Explicitly **not present**: production email delivery, organisation creation/invitation/membership APIs, verification-resend and password-reset endpoints, tenant-scoped repositories or application services, Row Level Security policies, organisation context in the request principal, business-domain tables (connections, credentials, workflows, triggers, executions, outbox, audit), Redis, queues, connectors, workflow engine, background workers, telemetry exporters, local agent, frontend.
 
-The current request path is unchanged and works with no database configured:
+The current request path is:
 
 ```text
 client → httpserver (middleware) → GET /health → {"status":"ok"}
+client → httpserver → POST /api/v1/auth/{register,verify-email,login,logout}
+client → httpserver (requireAuth [+ requireCSRF on logout]) → GET /api/v1/auth/me
 ```
 
-The database path is separate from the API process:
+The database paths are:
 
 ```text
+cmd/api → internal/platform/database (config + pool) → PostgreSQL
 cmd/migrate → internal/platform/database (config + migrator) → PostgreSQL
-future API/worker → internal/platform/database (config + pool) → PostgreSQL   (not implemented)
 ```
+
+**Authentication and session management (implemented in P1.1c; see [DATABASE.md](DATABASE.md) for SQL details):**
+
+| Endpoint | Auth / CSRF | Behaviour |
+| --- | --- | --- |
+| `POST /api/v1/auth/register` | Public | Accepts `email`, `display_name` and `password`; creates a `pending_verification` user with an Argon2id hash and a verification token, then returns `202 {"status":"verification_pending"}`. Duplicate case-insensitive email returns the same `202` without changing the account or sending a token. Validation `400`, email unavailable `503`, hashing capacity busy `503`. |
+| `POST /api/v1/auth/verify-email` | Public | Accepts `token`; atomically consumes a valid unexpired token and activates the user (`204`). Invalid, expired, consumed or superseded tokens return `400` with one generic message. |
+| `POST /api/v1/auth/login` | Public | Accepts `email` and `password`; invalid credentials return `401` with one generic message (unknown email and wrong password do comparable Argon2id work). Valid credentials for a pending/suspended/disabled account return `403 {"error":"account is not active"}` only after password verification. Success returns `200 {"user":{...}}` and sets session + CSRF cookies; raw tokens never appear in JSON. |
+| `POST /api/v1/auth/logout` | Session + CSRF | Revokes the current session, clears both cookies and returns `204`. Missing/invalid session `401`; CSRF failure `403`. |
+| `GET /api/v1/auth/me` | Session | Returns `{id, email, display_name, status, email_verified}` for a live session of an active, verified user, or generic `401`. |
+
+- **Password hashing:** Argon2id via `golang.org/x/crypto/argon2` with fixed default parameters `m=65536` KiB (64 MiB), `t=3`, `p=2`, 16-byte random salt and 32-byte key, encoded as PHC `$argon2id$v=19$m=65536,t=3,p=2$salt$hash`. Hash decoding validates bounded parameter ranges and compares in constant time; logs never contain passwords, hashes or tokens. Concurrent derivations are capped at 4 (roughly 256 MiB peak hashing memory), returning `ErrPasswordHashingBusy` → HTTP `503`.
+- **Registration input rules:** email is trimmed, case preserved and shape/length checked (maximum 254 characters); display name is trimmed (non-empty, maximum 200 characters); new passwords are 12–128 characters (and at most 512 bytes), not whitespace-only. Registration returns `503` if no email sender is available, rather than creating an unreachable account.
+- **Verification token lifecycle:** 32 random bytes encoded as 43-character base64url; only its SHA-256 hash and 32-byte length are stored. Default TTL 24h. Verification locks the user row and consumes the token and activates the user atomically, so concurrent verification attempts yield exactly one success. Only an unexpired, unconsumed token works. Reissuing via internal `IssueEmailVerificationToken` deletes all prior unconsumed tokens for that user in the same transaction (enforced by a partial unique index allowing at most one unconsumed token per user); there is no HTTP resend endpoint yet. Failed attempts do not consume valid tokens.
+- **Opaque sessions:** login generates 32 random bytes as base64url (43 characters) for the session token and a separate token for CSRF, storing only their SHA-256 hashes (32 bytes) in `user_sessions`. Session lifetime is absolute (default 24h via `SETU_AUTH_SESSION_TTL`), not sliding. Each request checks the hash, expiry, revocation and user status/verification; `last_used_at` is refreshed at most once per 5 minutes using database time. Logout marks one session revoked; internal `RevokeAllSessions` revokes all active sessions for a user. Sessions belong to the global user only; there is no organisation or role context yet.
+- **Cookies and CSRF:** session cookie is `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` by default and mandatory in production, optional `Domain`, with explicit `Expires`/`Max-Age` matching session expiry. The CSRF cookie (`<session cookie name>_csrf`) is intentionally readable by the browser (not `HttpOnly`) and shares the same attributes. State-changing authenticated requests require the double-submit pair plus server-side validation: `X-CSRF-Token` header must equal the CSRF cookie and match the hash bound to the active, unrevoked, unexpired session of an active user. Auth routes send `Cache-Control: no-store`.
+- **Rate limits:** fixed-window, in-memory, per process: login 20/IP and 10/email per 15 minutes; registration 10/IP per hour; verification 30/IP per 15 minutes. Exceeding a limit returns `429` with `Retry-After`. Client IP is derived from `RemoteAddr` only (proxy headers are not trusted) and limits reset on restart or differ across replicas.
+- **Email delivery boundary:** `EmailSender` with `Available()` and `SendVerification(ctx, msg)`. Default `UnavailableSender` fails registration with `503`. `FileSender` (development only, rejected in production) writes mode-`0600` JSON files containing the verification token into the configured directory (created with mode `0700` if missing; existing directories are left as-is) for manual inspection. **No production provider is implemented; selecting one requires approval.**
+- **Trust boundaries and limitations:** JSON bodies are limited to 16 KiB, require `application/json`, reject unknown fields and trailing data; all SQL uses parameters. Error responses are generic; internal errors are logged with operation/error without request bodies or secrets. No password reset, resend endpoint, email change, MFA, OAuth, rate-limit persistence, audit log, or CSRF-protected routes beyond logout exist yet.
 
 **Core identity and organisation schema (implemented in migration `000002_identity_and_organisations`):**
 
-- **Global identity — `users`.** A user account is global and is not tied to a single organisation. Emails are stored as supplied (case preserved) with a case-insensitive unique index on `lower(email)`, alongside basic shape/length checks. `password_hash` is nullable and reserved for P1.1c; no passwords, sessions or tokens are handled yet.
+- **Global identity — `users`.** A user account is global and is not tied to a single organisation. Emails are stored as supplied (case preserved) with a case-insensitive unique index on `lower(email)`, alongside basic shape/length checks. `password_hash` is nullable for compatibility with the earlier schema but registration always writes an Argon2id hash; login rejects accounts that have no password hash with generic invalid credentials.
 - **Tenant boundary — `organisations`.** Each organisation is a business/customer account. Names are not required to be unique; slugs are unique and restricted to canonical lowercase hyphenated form. Statuses are `active`, `suspended` and `disabled`.
 - **Organisation-scoped access — `organisation_memberships`.** Links a global user to an organisation with an organisation-specific `role` (`owner`, `admin`, `member`) and `status` (`active`, `invited`, `suspended`). `UNIQUE (organisation_id, user_id)` guarantees one membership per organisation/user pair while allowing one user to belong to many organisations with different roles.
 - **Ownership invariant.** Deferred constraint triggers require every organisation to have at least one membership with `role = 'owner'` and `status = 'active'` at transaction commit. Organisation creation and its first active owner must be in the same transaction; concurrent removal of the last owners is serialised by locking the organisation row.
 - **Tenant isolation anchor.** `organisation_memberships` has `UNIQUE (organisation_id, id)` so future tenant-owned tables can reference a parent row with composite foreign keys such as `(organisation_id, membership_id) REFERENCES organisation_memberships (organisation_id, id)`.
-- **Delete behaviour.** Foreign keys use `ON DELETE RESTRICT`; deleting a global user or an organisation never cascades. No RLS policies, tenant-scoped repositories, application APIs, authentication or tenant-owned business tables exist yet. See [docs/DATABASE.md](DATABASE.md) for the full schema, guarantees and limitations.
+- **Delete behaviour.** Foreign keys use `ON DELETE RESTRICT`; deleting a global user or an organisation never cascades, including auth records. No RLS policies, tenant-scoped repositories, organisation APIs or tenant-owned business tables exist yet. See [docs/DATABASE.md](DATABASE.md) for the full schema, guarantees and limitations.
 
 ---
 
@@ -121,7 +143,7 @@ internal/
   httpserver/     HTTP transport for the API
   platform/       Logging, telemetry, shared process concerns (database/ holds PostgreSQL pool config, construction and migrator)
   tenancy/        Organisations, users, memberships, roles
-  auth/           Authentication and session/token handling
+  auth/           Authentication and session/token handling (implemented: hashing, tokens, service, config, email boundary)
   connections/    Per-organisation connections and integration registry
   credentials/    Secret storage, envelope encryption, OAuth token lifecycle
   connectors/     Connector contract and per-application adapters
@@ -144,7 +166,7 @@ internal/
 - Exposes health, readiness and (later) metrics endpoints.
 - Contains **no business logic**; handlers call domain services.
 
-**Today:** minimal `internal/httpserver` with `GET /health`, request IDs, logging, panic recovery, 404/405 JSON responses.
+**Today:** `internal/httpserver` with `GET /health`, the five `/api/v1/auth` endpoints, authentication/CSRF middleware, in-process auth rate limiting, request IDs, logging, panic recovery, and 404/405 JSON responses. The authenticated principal carries only minimal global user identity (no organisation/role context yet).
 
 ### 4.2 Configuration management
 
@@ -153,7 +175,7 @@ internal/
 - Secrets (database credentials, encryption keys, OAuth client secrets, signing keys) are never committed, never logged and are loaded from a secret manager or environment injection in production.
 - Configuration is passed explicitly into components; no hidden global config.
 
-**Today:** the API reads `SETU_HTTP_ADDR` only. The database foundation reads `SETU_DATABASE_URL`, `SETU_DATABASE_MAX_CONNS` (default 10), `SETU_DATABASE_MIN_CONNS` (default 0) and `SETU_DATABASE_MAX_CONN_LIFETIME` (default 1h); database errors redact the URL and password. The API does not read database variables yet. Future additions: Redis address, encryption key references, OAuth client credentials, telemetry exporters, public base URL, environment name.
+**Today:** the API reads `SETU_HTTP_ADDR` plus the auth settings (`SETU_ENV`, `SETU_AUTH_COOKIE_NAME`, `SETU_AUTH_COOKIE_DOMAIN`, `SETU_AUTH_COOKIE_SECURE`, `SETU_AUTH_SESSION_TTL`, `SETU_AUTH_VERIFICATION_TTL`, `SETU_AUTH_DEV_EMAIL_DIR`) and database settings (`SETU_DATABASE_URL`, `SETU_DATABASE_MAX_CONNS`, `SETU_DATABASE_MIN_CONNS`, `SETU_DATABASE_MAX_CONN_LIFETIME`). Defaults are production-safe (`SETU_ENV=production`, secure cookies); production rejects insecure cookies and the development email outbox. Database errors redact the URL and password. Future additions: production email provider credentials, Redis address, encryption key references, OAuth client credentials, telemetry exporters, public base URL.
 
 ### 4.3 Business logic
 
@@ -176,7 +198,7 @@ internal/
 - `organisation_memberships` connects users to organisations with `role` in `owner`, `admin`, `member` and `status` in `active`, `invited`, `suspended`. `UNIQUE (organisation_id, user_id)` enforces one membership per user per organisation; one user can hold different roles in different organisations.
 - A deferred constraint trigger enforces at least one active owner per organisation at transaction commit, with row locking to serialise concurrent last-owner changes. Tests verify creation, transfer, rejection and concurrent demotion cases.
 - `UNIQUE (organisation_id, id)` provides a composite tenant anchor for future tenant-owned tables; foreign keys use `ON DELETE RESTRICT`.
-- Authentication, organisation creation/invitation APIs, role-aware authorisation checks, repositories and a full permissions engine are **not implemented**.
+- Organisation creation/invitation APIs, role-aware authorisation checks, tenant-scoped repositories and a full permissions engine are **not implemented**. Global email/password authentication and sessions are implemented in P1.1c.
 
 ### 4.5 Integration registry
 
@@ -245,18 +267,19 @@ Execution concurrency is bounded per organisation and per connector so one tenan
 
 ### 4.12 PostgreSQL
 
-- **System of record:** core identity and organisation tables (`users`, `organisations`, `organisation_memberships`) are implemented in migration `000002_identity_and_organisations`. Still planned: connections (metadata), credentials, workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries.
+- **System of record:** core identity and organisation tables (`users`, `organisations`, `organisation_memberships`) are implemented in migration `000002_identity_and_organisations`; authentication/session tables (`user_sessions`, `email_verification_tokens`) are implemented in migration `000003_authentication`. Still planned: connections (metadata), credentials, workflow definitions and versions, triggers, executions, step runs, dead-letter records, audit events and outbox entries.
 - **Driver and pooling:** accessed with `pgx` (`pgx/v5`) using parameterised queries; no ORM.
   - **Implemented foundation (`internal/platform/database`):** environment-driven config with validation and defaults (`SETU_DATABASE_URL`; `SETU_DATABASE_MAX_CONNS` default 10; `SETU_DATABASE_MIN_CONNS` default 0, not greater than max; `SETU_DATABASE_MAX_CONN_LIFETIME` default 1h, greater than zero). `database.New(ctx, cfg)` validates configuration, builds a `pgxpool` with the configured limits, applies a 5-second default connect timeout when the URL does not specify one, pings to verify connectivity, and closes the pool if construction or ping fails. The caller owns the pool and closes it with `Close()`. Errors returned from configuration, construction and the migration CLI redact the URL and any embedded password.
-  - **Connection lifecycle:** the pool is intended to be long-lived per process and closed during graceful shutdown. The API does not construct a pool yet: it starts, serves `GET /health` and shuts down without any database configuration. Wiring the pool into the API and adding a readiness check are planned.
+  - **Connection lifecycle (implemented in P1.1c):** `cmd/api` loads database config at startup, opens and pings the pool with `database.New`, shares it with the auth service, and closes it during graceful shutdown. API startup fails (with redacted errors) if `SETU_DATABASE_URL` is missing/invalid or PostgreSQL is unreachable. Migrations still run only via `cmd/migrate`. A dedicated readiness endpoint/check remains planned.
 - **Migrations (implemented):**
   - Versioned SQL files live in `migrations/` as `NNNNNN_name.up.sql` and `NNNNNN_name.down.sql`, applied with `github.com/golang-migrate/migrate/v4` (file source, `pgx/v5` database driver) through `cmd/migrate`. golang-migrate records the version and dirty flag in the `schema_migrations` table in the target database.
   - Commands: `up [N]`, `down N`, `version`, `force VERSION` (recovery only), with `-path DIR` defaulting to `migrations`. Migration credentials come from `SETU_DATABASE_URL`.
   - Migrations are **explicit**: neither the API nor any other process applies migrations automatically at startup. Every migration must have a working down migration. A failed migration leaves the version marked dirty; fix the cause, then use `force` to restore the last good version.
   - `000001_baseline` intentionally creates no schema objects, so the pipeline is exercised without committing to premature tables.
   - `000002_identity_and_organisations` creates `users`, `organisations` and `organisation_memberships` using PostgreSQL 18 native `uuidv7()` primary keys (no extension or Go UUID package). It adds check constraints for allowed status/role values, non-blank names, canonical slugs, email shape and timestamp consistency; a unique index on `lower(email)` for case-insensitive email uniqueness while preserving the stored email; organisation slug uniqueness; membership uniqueness on `(organisation_id, user_id)`; composite uniqueness on `(organisation_id, id)`; indexes for user membership lookups and active-owner checks; `ON DELETE RESTRICT` foreign keys; and deferred constraint triggers enforcing at least one active owner per organisation. The down migration drops only the objects introduced by `000002` (tables without `CASCADE`, then the trigger function).
+  - `000003_authentication` creates `user_sessions` and `email_verification_tokens` with `uuidv7()` primary keys, 32-byte SHA-256 token-hash columns, unique hash constraints, expiry/revocation/consumption checks, restrictive foreign keys to `users`, lookup/partial indexes (at most one unconsumed verification token per user) and no extensions. Authentication/session logic lives in `internal/auth`; plaintext passwords and raw tokens are never stored. The down migration drops only those two tables without `CASCADE`.
 - **Tenant isolation (foundation implemented; enforcement layers planned):** `users` is global; access is scoped through `organisation_memberships` with organisation-scoped roles and statuses. Every future tenant-owned table must include `organisation_id uuid NOT NULL REFERENCES organisations (id)`, choose delete behaviour deliberately (`RESTRICT` or `NO ACTION` unless a documented decision says otherwise), and enforce cross-tenant references with composite foreign keys against parent `UNIQUE (organisation_id, id)` anchors. The first anchor, `organisation_memberships_organisation_id_id_key`, is verified by an integration test using a representative tenant-owned probe table. No tenant-owned business tables or tenant-scoped repositories exist yet, so tenant isolation is **not complete**.
-- **Row Level Security (decision deferred):** RLS is not enabled in `000002` because there is no authenticated session or tenant context yet; policies would either block legitimate access or give a false sense of enforcement. Expected future strategy: introduce least-privilege application, worker and migration database roles; set the organisation context per transaction (for example via a transaction-local setting); add `USING` and `WITH CHECK` policies on tenant-owned tables once the auth/session model exists; evaluate `FORCE ROW LEVEL SECURITY`. Revisit alongside P1.1c authentication and session management.
+- **Row Level Security (decision deferred):** RLS is not enabled in `000002` or `000003`. Global user authentication and opaque sessions now exist (P1.1c), but sessions carry no organisation/membership context and no tenant-owned business tables exist; policies would need a session setting nothing sets yet or give a false sense of enforcement. Expected future strategy: introduce least-privilege application, worker and migration database roles; add organisation/membership selection to authentication; set the organisation context per transaction (for example via a transaction-local setting); add `USING` and `WITH CHECK` policies on tenant-owned tables; evaluate `FORCE ROW LEVEL SECURITY`.
 - **Transactions (planned):** cover state changes that must be atomic (for example execution state + outbox insert).
 - **Operational requirements (planned for production):** automated backups with point-in-time recovery, encryption at rest, least-privilege database roles per process (application, worker, migration), connection pooling, and tested restore procedures. The local Compose container and placeholder credentials are for development only.
 
@@ -276,7 +299,7 @@ See [section 8](#8-local-connector-architecture-proposed). In summary: an outbou
 - **Logs:** structured JSON via `log/slog` (already in place for the API). Requests, executions and connector calls carry correlation identifiers: `request_id`, `organisation_id`, `execution_id`, `connection_id`. Logs never include credentials, tokens or full sensitive payloads.
 - **Traces:** OpenTelemetry tracing across API requests, queue processing, execution steps and outbound connector calls, propagated through job metadata.
 - **Metrics:** Prometheus metrics for HTTP latency/error rate, queue depth and job age, execution throughput and success/failure by error class, connector latency and rate-limit events, retry and dead-letter counts.
-- **Health:** liveness (`/health`, process is running) and readiness (dependencies reachable) separated when dependencies are added. Today `/health` is process-only and does not check PostgreSQL.
+- **Health:** liveness (`/health`, process is running) and readiness (dependencies reachable) separated when dependencies are added. Today `/health` is process-only and does not check PostgreSQL, although API startup itself pings PostgreSQL before serving.
 - **Alerting:** queue backlog, elevated failure or dead-letter rates, credential refresh failures, webhook verification failures and agent disconnections.
 
 ---
@@ -287,9 +310,9 @@ See [section 8](#8-local-connector-architecture-proposed). In summary: an outbou
 
 Proposed controls, applied together (defence in depth):
 
-1. **Tenant-scoped identity (schema foundation implemented; authentication not implemented).** Every authenticated principal will resolve to explicit memberships. The organisation context is set by authentication, and every query is scoped by `organisation_id` taken from that context. Global `users` and organisation-scoped `organisation_memberships` tables exist; no authentication or session exists yet.
+1. **Tenant-scoped identity (schema foundation and global authentication implemented; organisation context planned).** Every authenticated principal will resolve to explicit memberships. The organisation context is set by authentication, and every query is scoped by `organisation_id` taken from that context. Global `users`, organisation-scoped `organisation_memberships` and database-backed user sessions exist; sessions currently resolve to a global user only, with no membership/role selection.
 2. **Data model (foundation implemented; child tables planned).** Implemented: global `users`, tenant `organisations`, and `organisation_memberships` with `UNIQUE (organisation_id, user_id)`, composite unique anchor `(organisation_id, id)`, `ON DELETE RESTRICT` foreign keys and the active-owner constraint trigger. Planned: every future tenant-owned table carries `organisation_id NOT NULL`, references to other tenant rows use composite foreign keys against parent `(organisation_id, id)` anchors or equivalent, and global tables (connector registry, reference data) are explicitly allow-listed.
-3. **Data access layer (planned).** Repositories will require an organisation-scoped handle; there is no unscoped query path for tenant data in application code. PostgreSQL row-level security is **not enabled yet** because there is no authentication context; it will be evaluated as an additional safety net with least-privilege roles and a transaction-local organisation setting, without relying on it as the only control.
+3. **Data access layer (planned).** Repositories will require an organisation-scoped handle; there is no unscoped query path for tenant data in application code. PostgreSQL row-level security is **not enabled yet**: authentication exists, but no organisation/membership context is established in the session and no tenant-owned business tables exist. It will be evaluated as an additional safety net with least-privilege roles and a transaction-local organisation setting, without relying on it as the only control.
 4. **Authorisation (planned).** Role checks (owner/admin/member) will run before domain actions. Object access will always re-check that the object belongs to the caller's organisation, preventing cross-tenant access through guessed IDs. The schema stores roles but implements no permissions engine or authorisation code.
 5. **Background work.** Jobs carry `organisation_id` and re-verify ownership of every referenced connection, credential and workflow before acting.
 6. **Credentials.** Encryption keys and records are scoped per tenant; decryption requests are authorised against organisation and connection.
@@ -330,6 +353,17 @@ Workflow execution involves external systems that fail, slow down, rate-limit an
 
 Security is a design constraint, not a later hardening phase.
 
+### Authentication and session security (implemented in P1.1c)
+
+- **Passwords:** Argon2id (`m=65536`, `t=3`, `p=2`, 16-byte random salt, 32-byte key) via `golang.org/x/crypto/argon2`; parameters are encoded in the PHC hash and decoded with strict bounds. Passwords are 12–128 characters on registration and never logged or stored in plaintext. Concurrent Argon2id operations are capped at 4, returning `503` when saturated.
+- **Enumeration and timing:** registration returns the same `202` for new and existing addresses and does no duplicate token delivery; login returns the same `401` for unknown email and wrong password and performs a dummy Argon2id verification for unknown/no-password accounts. Account-state `403` is returned only after a valid password.
+- **Sessions:** opaque 256-bit random tokens, stored only as 32-byte SHA-256 hashes, delivered in `HttpOnly`, `SameSite=Lax`, `Secure` (mandatory in production) cookies. Sessions have absolute expiry (default 24h), are validated against expiry/revocation/user status on every request, refresh `last_used_at` at most every 5 minutes, and are individually revoked on logout or all at once via internal `RevokeAllSessions`. No tokens are returned in JSON or logged.
+- **CSRF:** double-submit CSRF cookie plus `X-CSRF-Token` header, validated against a server-side hash bound to the active session. Logout requires both session and valid CSRF. `SameSite=Lax` is defence in depth, not the only CSRF control.
+- **Email verification:** 256-bit random tokens stored only as SHA-256 hashes; default 24h TTL; atomic single-use consumption under a user-row lock; reissuing invalidates prior unconsumed tokens. Verification delivery is behind an `EmailSender` interface. The only available non-production sender is a file outbox (`0600` files in a directory created `0700` if missing), rejected in production; **no production email provider exists yet**, so production registration fails safely with `503`.
+- **Rate limiting:** in-process fixed-window limits (login 20/IP and 10/email per 15m; register 10/IP per hour; verify 30/IP per 15m) with `Retry-After`. They are per process and do not protect a multi-replica deployment; a shared store (for example Redis) is needed before horizontal scaling.
+- **Input handling and errors:** JSON auth bodies are limited to 16 KiB, require `application/json`, and reject unknown fields/trailing content. All SQL is parameterised. Internal errors return a generic `500` and are logged without request bodies, passwords, hashes, cookies or tokens; auth responses carry `Cache-Control: no-store`.
+- **Deployment requirements still missing:** TLS termination/reverse proxy with correct client-IP handling (rate limits currently use `RemoteAddr` only and do not trust forwarded headers), production email provider, persistent/shared rate limiting, secret management for DB credentials, least-privilege DB roles, audit logging, account recovery/verification resend, and security headers/CORS policy for browser clients.
+
 ### Credential protection
 
 - **Encrypt external application credentials at rest** using envelope encryption (per-record data keys wrapped by a KMS-held master key). The database never stores plaintext tokens or keys.
@@ -353,7 +387,7 @@ Security is a design constraint, not a later hardening phase.
 
 ### Tenant boundary enforcement
 
-See [Multi-tenancy](#5-multi-tenancy). Current implementation is limited to schema foundations: global users, organisation-scoped memberships with unique `(organisation_id, user_id)`, the composite `(organisation_id, id)` anchor, restrictive foreign keys, the active-owner trigger, and integration tests verifying that composite foreign keys reject cross-organisation references. Authentication, tenant-scoped data access, domain authorisation checks, RLS policies and tenant-owned business tables do not exist yet, so cross-tenant isolation is **not complete**.
+See [Multi-tenancy](#5-multi-tenancy). Current implementation is limited to schema foundations plus global user authentication: global users, organisation-scoped memberships with unique `(organisation_id, user_id)`, the composite `(organisation_id, id)` anchor, restrictive foreign keys, the active-owner trigger, and integration tests verifying that composite foreign keys reject cross-organisation references. Sessions carry only a global user identity; organisation selection, tenant-scoped data access, domain authorisation checks, RLS policies and tenant-owned business tables do not exist yet, so cross-tenant isolation is **not complete**.
 
 ### Least privilege
 
@@ -420,7 +454,9 @@ The core identity/organisation entities are implemented in migration `000002_ide
 
 | Entity | Purpose | Tenant-scoped | Status |
 | --- | --- | --- | --- |
-| User | Global user identity; one account can belong to multiple organisations. | No (global) | **Implemented** — `users` |
+| User | Global user identity; one account can belong to multiple organisations. | No (global) | **Implemented** — `users` (Argon2id `password_hash`, status/verification fields) |
+| User session | Opaque, revocable login session bound to a global user; stores hashes of session and CSRF tokens. | No (global) | **Implemented** — `user_sessions` |
+| Email verification token | Single-use, expiring token (stored as hash) to activate a pending account. | No (global) | **Implemented** — `email_verification_tokens` |
 | Organisation | Tenant boundary and subscription owner. | — | **Implemented** — `organisations` |
 | Organisation membership | Link between a user and an organisation with organisation-scoped role and status; ownership invariant enforced at commit. | Yes (the membership itself) | **Implemented** — `organisation_memberships` |
 | Connection | An organisation's authorised link to an external application (metadata and status; secrets stored separately). | Yes | Planned |
@@ -441,8 +477,9 @@ The core identity/organisation entities are implemented in migration `000002_ide
 These will be recorded as short decision records when resolved in the relevant phase:
 
 - **P1.1a (resolved):** PostgreSQL foundation and migration tooling — `golang-migrate` v4 with the `pgx/v5` database driver and file source, wrapped by `cmd/migrate`; SQL migrations live in `migrations/`; local PostgreSQL 18 via Compose.
-- **P1.1b (resolved):** identity and tenancy schema foundation — global `users`; `organisations`; organisation-scoped `organisation_memberships` with roles `owner`/`admin`/`member` and statuses `active`/`invited`/`suspended`; PostgreSQL 18 native `uuidv7()` primary keys (no extension or Go UUID package); case-preserved email with case-insensitive uniqueness on `lower(email)`; canonical lowercase unique organisation slugs; composite unique anchor `(organisation_id, id)` on memberships for future tenant-scoped foreign keys; `ON DELETE RESTRICT` foreign keys; deferred constraint triggers enforcing at least one active owner per organisation. RLS was deliberately deferred until an authentication/tenant context exists. Authentication, tenant-scoped repositories, RLS policies and full multi-tenancy are **not implemented**.
-- **P1 (pending):** when and how the API wires the connection pool and readiness check; session/API authentication mechanism; password hashing; RLS adoption, database roles and policy design; organisation creation/invitation/role-management services; credential encryption key management choice (cloud KMS vs. self-managed key).
+- **P1.1b (resolved):** identity and tenancy schema foundation — global `users`; `organisations`; organisation-scoped `organisation_memberships` with roles `owner`/`admin`/`member` and statuses `active`/`invited`/`suspended`; PostgreSQL 18 native `uuidv7()` primary keys (no extension or Go UUID package); case-preserved email with case-insensitive uniqueness on `lower(email)`; canonical lowercase unique organisation slugs; composite unique anchor `(organisation_id, id)` on memberships for future tenant-scoped foreign keys; `ON DELETE RESTRICT` foreign keys; deferred constraint triggers enforcing at least one active owner per organisation. RLS was deliberately deferred until an authentication/tenant context exists. At P1.1b, authentication, tenant-scoped repositories, RLS policies and full multi-tenancy were not implemented; P1.1c (below) adds global authentication and sessions, while tenant-scoped repositories, RLS policies and full multi-tenancy remain **not implemented**.
+- **P1.1c (resolved):** authentication and session management — email/password registration with Argon2id (`m=65536,t=3,p=2`, 16-byte salt, 32-byte key) stored in PHC format; 256-bit opaque session, CSRF and verification tokens stored only as SHA-256 hashes (PostgreSQL tables `user_sessions` and `email_verification_tokens`, migration `000003`); `HttpOnly`/`Secure` (production)/`SameSite=Lax` session cookie plus non-`HttpOnly` CSRF cookie and `X-CSRF-Token` header validated against a session-bound hash; absolute session TTL (default 24h) with 5-minute throttled `last_used_at`; single-use verification tokens (default 24h TTL) with atomic consumption and reissue invalidating prior unconsumed tokens; fixed-window in-process rate limits; `EmailSender` boundary with development-only file outbox and no production provider. The API now opens the PostgreSQL pool at startup.
+- **P1 (pending):** production email provider and delivery configuration; shared rate-limit store and trusted-proxy/client-IP policy; readiness check; RLS adoption, database roles and policy design; organisation creation/invitation/role-management services; credential encryption key management choice (cloud KMS vs. self-managed key); password reset and verification-resend flows.
 - **P2:** connector contract shape; OAuth callback and token lifecycle implementation; handling of arbitrary versus templated Excel workbook structures.
 - **P3:** queue library and Redis data structures; workflow definition schema and mapping expression model; concurrency and rate-limit policy defaults.
 - **P4:** agent transport protocol and enrolment mechanism; TallyPrime interface; Windows packaging.

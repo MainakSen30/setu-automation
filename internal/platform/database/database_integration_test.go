@@ -57,7 +57,19 @@ func resetTestSchema(rawURL string) error {
 	}
 	defer pool.Close()
 
-	_, err = pool.Exec(ctx, "DROP TABLE IF EXISTS setu_migration_probe, schema_migrations")
+	if _, err := pool.Exec(ctx, `
+		DROP TABLE IF EXISTS
+			setu_rollback_canary,
+			setu_migration_probe,
+			setu_tenant_probe,
+			organisation_memberships,
+			organisations,
+			users,
+			schema_migrations
+	`); err != nil {
+		return err
+	}
+	_, err = pool.Exec(ctx, "DROP FUNCTION IF EXISTS setu_assert_organisation_has_active_owner()")
 	return err
 }
 
@@ -162,7 +174,7 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 1, false)
+	assertMigrationVersion(t, m, 2, false)
 
 	if err := m.Up(); !errors.Is(err, migrate.ErrNoChange) {
 		t.Errorf("second Up() error = %v, want migrate.ErrNoChange", err)
@@ -170,6 +182,11 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 1, false)
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("second Steps(-1) error = %v", err)
 	}
 	v, dirty, err := m.Version()
 	if !errors.Is(err, migrate.ErrNilVersion) {

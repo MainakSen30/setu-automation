@@ -1,0 +1,25 @@
+# Local PostgreSQL for Setu development only. Not for production use.
+# Compatible with Docker Compose v2 and Docker-compatible runtimes such as
+# Docker Desktop, Colima and OrbStack. Copy .env.example to .env and set a
+# local-only POSTGRES_PASSWORD before starting.
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-setu}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
+      POSTGRES_DB: ${POSTGRES_DB:-setu}
+    ports:
+      - "127.0.0.1:${SETU_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18 images store data under /var/lib/postgresql/18/docker.
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres_data:
+    name: setu_postgres_data

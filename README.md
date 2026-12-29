@@ -92,7 +92,7 @@ The intended workflow for a Setu user:
 - Migrations: `000001_baseline` (no schema objects), `000002_identity_and_organisations` (`users`, `organisations`, `organisation_memberships`), `000003_authentication` (`user_sessions`, `email_verification_tokens`) and `000004_tenant_isolation_rls` (context helpers, RLS policies, `SECURITY DEFINER` helpers, runtime grants).
 - Database-enforced tenant isolation foundation: separate non-owner runtime role `setu_runtime` with RLS enabled on `organisations`, `organisation_memberships` and `organisation_invitations`; transaction-local user/organisation context (`setu.user_id`, `setu.organisation_id`) set with parameterised `set_config(..., true)`; RLS policy helpers with fixed empty `search_path`; no RLS on global auth tables; membership, invitation and ownership operations run through narrow `SECURITY DEFINER` functions with empty `search_path`, fully qualified objects, revoked `PUBLIC` execute and runtime-only grants. Invitations use a composite tenant foreign key to memberships and are visible only to active owners/admins in matching organisation context; the runtime role has `SELECT`-only privileges on all three tenant tables. Verified cross-tenant denial, pool commit/rollback isolation, concurrent isolation, runtime role privilege restrictions and runtime HTTP flows in integration tests.
 - Local PostgreSQL development container (`compose.yaml`), multi-stage non-root `Dockerfile`, explicit `Makefile` Compose targets and `.env.example` placeholder variables (P1.2).
-- GitHub Actions CI (`.github/workflows/ci.yml`, P1.3) on pull requests, pushes to `setu-backend` and manual dispatch: Go format/vet/unit/race/build gates, PostgreSQL 18 integration and race-integration tests under separate migration/runtime roles with no skipped tests, a disposable legacy-ownership upgrade fixture, Docker image build and `/health` smoke test with a report-only Trivy scan, isolated Compose/Makefile target verification, pinned `govulncheck` (report-only for pre-existing Go 1.26.1 standard-library advisories) and PR-only dependency review. No image publishing or deployment. See [Continuous integration](#continuous-integration).
+- GitHub Actions CI (`.github/workflows/ci.yml`, P1.3) on pull requests targeting `main`, pushes to `main` and manual dispatch (`setu-backend` is the working branch; CI and any future CD run on `main`): Go format/vet/unit/race/build gates, PostgreSQL 18 integration and race-integration tests under separate migration/runtime roles with no skipped tests, a disposable legacy-ownership upgrade fixture, Docker image build and `/health` smoke test with a report-only Trivy scan, isolated Compose/Makefile target verification, pinned `govulncheck` (report-only for pre-existing Go 1.26.1 standard-library advisories) and PR-only dependency review. No image publishing or deployment. See [Continuous integration](#continuous-integration).
 - Unit tests for configuration, HTTP routing/auth/organisation/membership handlers, password hashing, token generation, validation, slug canonicalisation, role helpers, invitation TTL/email/role/token/delivery helpers, rate limiting, auth config and email outbox behaviour, plus opt-in integration tests against a disposable PostgreSQL test database (schema, constraints, migration rollback, auth/session lifecycle, organisation creation/listing/context resolution, membership/invitation lifecycle, permission matrix, token secrecy, concurrent acceptance/transfer/owner protection, tenant security, and end-to-end HTTP auth/organisation/membership/invitation flows).
 
 ### Planned capabilities (not implemented)
@@ -481,11 +481,17 @@ For a local PostgreSQL 18 instance outside Compose, create a migration role/owne
 
 ## Continuous integration
 
-CI is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for GitHub-hosted `ubuntu-latest` runners and targets Go `1.26.1` with `actions/setup-go` module caching. It triggers on:
+CI is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for GitHub-hosted `ubuntu-latest` runners and targets Go `1.26.1` with `actions/setup-go` module caching.
 
-- **Pull requests** targeting any branch.
-- **Pushes** to `setu-backend` (the repository's default/primary branch on GitHub, verified via the remote API).
-- **Manual runs** (`workflow_dispatch`).
+**Branch model:** `setu-backend` is the **working branch** (day-to-day development commits and pushes happen here; pushing to `setu-backend` does not trigger CI). `main` is the **main/integration and release branch** and GitHub's default branch. All CI runs on `main`, and any future CD / deployment / release automation must also trigger from `main` only (no CD exists yet).
+
+Typical flow: commit and push work on `setu-backend`, open a pull request from `setu-backend` into `main` (or merge `setu-backend` into `main` and push `main`). To run CI on `setu-backend` *before* opening a PR, trigger a manual run (`gh workflow run ci.yml --ref setu-backend`) or run the local gates in [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md).
+
+It triggers on:
+
+- **Pull requests** targeting `main` (for example from `setu-backend`).
+- **Pushes** to `main` (the repository's default branch on GitHub, verified via the remote API).
+- **Manual runs** (`workflow_dispatch`) on any selected branch, including `setu-backend`.
 
 Jobs (permissions default to read-only `contents: read`, checkout uses `persist-credentials: false`, and every external action is pinned to a full commit SHA; the repository also enforces `sha_pinning_required`):
 
@@ -500,7 +506,7 @@ Jobs (permissions default to read-only `contents: read`, checkout uses `persist-
 
 **Security policy summary:** govulncheck on Go `1.26.1` currently reports **24 reachable standard-library advisories** fixed in later Go `1.26.x` patches (up to `go1.26.12`), and Trivy reports Alpine/Go-binary advisories for the pinned `1.26.1` base image. They are report-only so pre-existing toolchain patch findings do not mask PR regressions; execution/scanner errors still fail. **Recommended follow-up (not done in P1.3):** upgrade `go.mod`, `Dockerfile` and CI `GO_VERSION` together to a current patched `1.26.x` release and then make govulncheck exit `3` blocking. Scans never guarantee security. See [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md#continuous-integration-github-actions) for triage rules and local reproduction commands.
 
-**Branch protection is not enabled.** Required status checks must be configured in GitHub repository settings by an admin; recommended check names and settings are listed in [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md#branch-protection-recommended-not-enabled). **`web/` is a placeholder only — there is intentionally no frontend CI.**
+**Branch protection is not enabled on `main` (or `setu-backend`).** Required status checks on `main` must be configured in GitHub repository settings by an admin; recommended check names and settings are listed in [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md#branch-protection-recommended-not-enabled). **`web/` is a placeholder only — there is intentionally no frontend CI.**
 
 ---
 

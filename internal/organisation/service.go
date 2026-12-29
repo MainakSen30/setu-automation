@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -16,18 +17,50 @@ import (
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
-// Service implements organisation creation, listing and request-scoped
-// membership validation against PostgreSQL.
+// Option configures optional organisation service behaviour.
+type Option func(*Service)
+
+// WithInvitationTTL sets the lifetime of newly created invitations.
+func WithInvitationTTL(ttl time.Duration) Option {
+	return func(s *Service) { s.invitationTTL = ttl }
+}
+
+// WithInvitationSender sets the invitation delivery boundary.
+func WithInvitationSender(sender InvitationSender) Option {
+	return func(s *Service) {
+		if sender != nil {
+			s.invitationSender = sender
+		}
+	}
+}
+
+// Service implements organisation lifecycle, membership management and
+// invitations against PostgreSQL.
 type Service struct {
-	db *pgxpool.Pool
+	db               *pgxpool.Pool
+	invitationTTL    time.Duration
+	invitationSender InvitationSender
 }
 
 // NewService constructs an organisation service using an existing pool.
-func NewService(db *pgxpool.Pool) (*Service, error) {
+func NewService(db *pgxpool.Pool, opts ...Option) (*Service, error) {
 	if db == nil {
 		return nil, errors.New("database pool is required")
 	}
-	return &Service{db: db}, nil
+	svc := &Service{
+		db:               db,
+		invitationTTL:    DefaultInvitationTTL,
+		invitationSender: UnavailableInvitationSender{},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	if err := validateInvitationTTL(svc.invitationTTL); err != nil {
+		return nil, err
+	}
+	return svc, nil
 }
 
 // Create inserts an organisation and its initial active owner membership in

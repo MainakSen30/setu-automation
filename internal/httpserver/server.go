@@ -47,26 +47,28 @@ type Server struct {
 	http *http.Server
 	log  *slog.Logger
 
-	auth              AuthService
-	organisations     OrganisationService
-	authCfg           auth.Config
-	registerIPLimiter *auth.RateLimiter
-	verifyIPLimiter   *auth.RateLimiter
-	loginIPLimiter    *auth.RateLimiter
-	loginEmailLimiter *auth.RateLimiter
+	auth                      AuthService
+	organisations             OrganisationService
+	authCfg                   auth.Config
+	registerIPLimiter         *auth.RateLimiter
+	verifyIPLimiter           *auth.RateLimiter
+	loginIPLimiter            *auth.RateLimiter
+	loginEmailLimiter         *auth.RateLimiter
+	invitationAcceptIPLimiter *auth.RateLimiter
 }
 
 // New builds an API server for the given configuration and dependencies.
 func New(cfg config.Config, log *slog.Logger, deps Dependencies) *Server {
 	s := &Server{
-		log:               log,
-		auth:              deps.Auth,
-		organisations:     deps.Organisations,
-		authCfg:           deps.AuthConfig,
-		registerIPLimiter: auth.NewRateLimiter(authRegisterIPLimit, authRegisterWindow),
-		verifyIPLimiter:   auth.NewRateLimiter(authVerifyIPLimit, authVerifyWindow),
-		loginIPLimiter:    auth.NewRateLimiter(authLoginIPLimit, authLoginIPWindow),
-		loginEmailLimiter: auth.NewRateLimiter(authLoginEmailLimit, authLoginIPWindow),
+		log:                       log,
+		auth:                      deps.Auth,
+		organisations:             deps.Organisations,
+		authCfg:                   deps.AuthConfig,
+		registerIPLimiter:         auth.NewRateLimiter(authRegisterIPLimit, authRegisterWindow),
+		verifyIPLimiter:           auth.NewRateLimiter(authVerifyIPLimit, authVerifyWindow),
+		loginIPLimiter:            auth.NewRateLimiter(authLoginIPLimit, authLoginIPWindow),
+		loginEmailLimiter:         auth.NewRateLimiter(authLoginEmailLimit, authLoginIPWindow),
+		invitationAcceptIPLimiter: auth.NewRateLimiter(invitationAcceptIPLimit, invitationAcceptWindow),
 	}
 	s.http = &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -139,7 +141,20 @@ func (s *Server) routes() http.Handler {
 	})
 	r.With(s.noStore, s.requireAuth, s.requireCSRF).Post("/api/v1/organisations", s.handleCreateOrganisation)
 	r.With(s.noStore, s.requireAuth).Get("/api/v1/organisations", s.handleListOrganisations)
-	r.With(s.noStore, s.requireAuth, s.requireOrganisationContext).Get("/api/v1/organisations/current", s.handleCurrentOrganisation)
+	r.Group(func(r chi.Router) {
+		r.Use(s.noStore, s.requireAuth, s.requireOrganisationContext)
+		r.Get("/api/v1/organisations/current", s.handleCurrentOrganisation)
+		r.Get("/api/v1/organisations/current/members", s.handleListMembers)
+		r.With(s.requireCSRF).Patch("/api/v1/organisations/current/members/{membershipID}/role", s.handleUpdateMemberRole)
+		r.With(s.requireCSRF).Post("/api/v1/organisations/current/members/{membershipID}/suspend", s.handleSuspendMember)
+		r.With(s.requireCSRF).Post("/api/v1/organisations/current/members/{membershipID}/reactivate", s.handleReactivateMember)
+		r.With(s.requireCSRF).Delete("/api/v1/organisations/current/members/{membershipID}", s.handleRemoveMember)
+		r.With(s.requireCSRF).Post("/api/v1/organisations/current/ownership-transfer", s.handleTransferOwnership)
+		r.Get("/api/v1/organisations/current/invitations", s.handleListInvitations)
+		r.With(s.requireCSRF).Post("/api/v1/organisations/current/invitations", s.handleCreateInvitation)
+		r.With(s.requireCSRF).Delete("/api/v1/organisations/current/invitations/{invitationID}", s.handleRevokeInvitation)
+	})
+	r.With(s.noStore, s.requireAuth, s.requireCSRF).Post("/api/v1/invitations/accept", s.handleAcceptInvitation)
 	return r
 }
 

@@ -5,7 +5,7 @@
 Setu is an India-first Integration Platform as a Service (iPaaS) for small and medium-sized manufacturing businesses. It connects the business applications manufacturers already use and automates the repetitive operational workflows between them — without replacing existing software or requiring custom integration development.
 
 > **Project status: early backend foundation and product discovery.**
-> Setu is **not** yet a production-ready integration platform. The implemented software is a Go API backed by PostgreSQL 18 with `GET /health`, email/password authentication endpoints (registration, email verification, login, logout and current user), and basic organisation lifecycle endpoints (create an organisation with an initial owner, list the caller's active organisations, and resolve `GET /api/v1/organisations/current` from `X-Organisation-ID`), Argon2id password hashing, opaque database-backed sessions, CSRF protection, in-process rate limiting and a development-only email outbox. There is **no production email provider** yet: without the development outbox, registration returns `503`. Organisation context is resolved per request with application-level membership checks only: tenant-scoped repositories, Row Level Security, invitations, role management, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
+> Setu is **not** yet a production-ready integration platform. The implemented software is a Go API backed by PostgreSQL 18 with `GET /health`, email/password authentication endpoints (registration, email verification, login, logout and current user), and basic organisation lifecycle endpoints (create an organisation with an initial owner, list the caller's active organisations, and resolve `GET /api/v1/organisations/current` from `X-Organisation-ID`), Argon2id password hashing, opaque database-backed sessions, CSRF protection, in-process rate limiting and a development-only email outbox. There is **no production email provider** yet: without the development outbox, registration returns `503`. PostgreSQL Row Level Security now protects the existing tenant tables (`organisations` and `organisation_memberships`) using transaction-scoped identity/organisation context and separate migration/runtime database roles; this is a foundation for database-enforced isolation, not complete multi-tenancy. Tenant-scoped repositories for business-domain tables, invitations, role management, connectors, workflow execution and every other planned capability described in this document are **not implemented**.
 >
 > See [Project status](#project-status) for details.
 
@@ -66,7 +66,7 @@ The intended workflow for a Setu user:
 
 ### Implemented today
 
-- Go HTTP API (`cmd/api`) using Chi, backed by a PostgreSQL connection pool (`internal/platform/database`, using `pgx/v5`). The API loads database/auth configuration at startup, pings PostgreSQL and exits if the database is unreachable. Migrations still never run automatically.
+- Go HTTP API (`cmd/api`) using Chi, backed by a PostgreSQL connection pool (`internal/platform/database`, using `pgx/v5`). The API loads database/auth configuration at startup, connects with the restricted runtime role (`SETU_DATABASE_URL`), verifies that role cannot bypass RLS or own public tables, pings PostgreSQL and exits if configuration, role verification or connectivity fails. Migrations still never run automatically.
 - `GET /health` endpoint returning `{"status":"ok"}`.
 - Email/password authentication (`internal/auth`, `internal/httpserver`):
   - `POST /api/v1/auth/register` — creates a `pending_verification` account and sends/records a verification token; duplicate addresses receive the same `202` response without modifying the account.
@@ -75,16 +75,17 @@ The intended workflow for a Setu user:
   - `POST /api/v1/auth/logout` — requires authentication and CSRF validation, revokes the current session and clears cookies.
   - `GET /api/v1/auth/me` — returns the minimal identity of the authenticated user.
 - Organisation lifecycle (`internal/organisation`, `internal/httpserver`):
-  - `POST /api/v1/organisations` — authenticates via session and validates CSRF, canonicalises the slug, and creates the organisation plus its initial active `owner` membership in one transaction (`201`); duplicate slugs return `409`.
+  - `POST /api/v1/organisations` — authenticates via session and validates CSRF, canonicalises the slug, and creates the organisation plus its initial active `owner` membership atomically through `public.setu_create_organisation(text, text)` inside a transaction-scoped user context (`201`); duplicate slugs return `409`. The runtime role has no direct `INSERT`/`UPDATE`/`DELETE` privilege on tenant tables.
   - `GET /api/v1/organisations` — lists only active organisations in which the caller has an active membership, in deterministic order (empty `organisations` array when none).
-  - `GET /api/v1/organisations/current` — requires `X-Organisation-ID` and re-checks an active membership in an active organisation against PostgreSQL on every request; the resolved organisation, membership ID and role are attached to the request context only (no organisation on the session).
+  - `GET /api/v1/organisations` and `GET /api/v1/organisations/current` run under a transaction-local `setu.user_id` context. Context resolution validates the active membership first and only then sets the transaction-local `setu.organisation_id`; if that succeeds, the resolved organisation, membership ID and role are attached to the request context only (no organisation on the session).
   - Small `Role`/`HasAnyRole` helper for `owner`, `admin` and `member`; no role modification, invitations, ownership transfer, switching or deletion endpoints exist.
 - Argon2id password hashing with embedded parameters, per-password random salts and a bounded concurrent-hashing capacity; opaque 256-bit session, CSRF and verification tokens stored only as SHA-256 hashes.
 - Session cookies are `HttpOnly` and `SameSite=Lax` (plus `Secure` in production); CSRF uses a double-submit cookie tied to the session plus the `X-CSRF-Token` header.
 - Fixed-window in-memory rate limits on login, registration and email verification (per process only; no Redis).
 - Small `EmailSender` boundary with an `UnavailableSender` default and a development-only file outbox (`SETU_AUTH_DEV_EMAIL_DIR`). **No production email provider exists yet.**
 - Explicit versioned SQL migration runner (`cmd/migrate`, using `golang-migrate` v4) with `up`, `down`, `version` and `force` commands.
-- Migrations: `000001_baseline` (no schema objects), `000002_identity_and_organisations` (`users`, `organisations`, `organisation_memberships`) and `000003_authentication` (`user_sessions`, `email_verification_tokens`).
+- Migrations: `000001_baseline` (no schema objects), `000002_identity_and_organisations` (`users`, `organisations`, `organisation_memberships`), `000003_authentication` (`user_sessions`, `email_verification_tokens`) and `000004_tenant_isolation_rls` (context helpers, RLS policies, `SECURITY DEFINER` helpers, runtime grants).
+- Database-enforced tenant isolation foundation: separate non-owner runtime role `setu_runtime` with RLS enabled on `organisations` and `organisation_memberships`; transaction-local user/organisation context (`setu.user_id`, `setu.organisation_id`) set with parameterised `set_config(..., true)`; RLS policy helpers with fixed empty `search_path`; no RLS on global auth tables; verified cross-tenant denial, pool commit/rollback isolation, concurrent isolation, runtime role privilege restrictions and runtime HTTP flows in integration tests.
 - Local PostgreSQL development container (`compose.yaml`) and `.env.example` placeholder variables.
 - Unit tests for configuration, HTTP routing/auth/organisation handlers, password hashing, token generation, validation, slug canonicalisation, role helpers, rate limiting, auth config and email outbox behaviour, plus opt-in integration tests against a disposable PostgreSQL test database (schema, constraints, migration rollback, auth/session lifecycle, organisation creation/listing/context resolution, concurrency and end-to-end HTTP auth/organisation flows).
 
@@ -103,7 +104,7 @@ Everything in the table below is **planned only**. No code for these capabilitie
 | Retry handling | Classify failures and retry transient errors with backoff; park unrecoverable runs for manual recovery. | Planned — not implemented |
 | Execution history | Per-organisation history of runs and steps with status, timing and sanitised error details. | Planned — not implemented |
 | Production email delivery | Real transactional email provider for verification messages (provider selection requires approval). | Planned — not implemented; development outbox only |
-| Organisation and user management | Organisation creation, listing, request-scoped organisation context, invitations, organisation switching, role management and complete tenant isolation. | Creation/listing/context implemented (P1.1d, application-level checks); invitations, role changes, switching/deletion and full isolation planned |
+| Organisation and user management | Organisation creation, listing, request-scoped organisation context, invitations, organisation switching, role management and complete tenant isolation. | Creation/listing/context implemented (P1.1d/P1.1e, transaction-scoped context + RLS on existing tenant tables); invitations, role changes, switching/deletion, business tenant tables and full isolation planned |
 
 ---
 
@@ -115,9 +116,9 @@ Everything in the table below is **planned only**. No code for these capabilitie
 | HTTP router | [Chi](https://github.com/go-chi/chi) v5 (`github.com/go-chi/chi/v5`) | **In use** |
 | Logging | Standard library `log/slog` (JSON handler) | **In use** |
 | Testing | Standard library `testing` and `net/http/httptest` | **In use** |
-| Database | PostgreSQL 18 (required for native `uuidv7()`; local development pinned to 18) | **In use** — identity/organisation schema in migration `000002` and auth/session tables in migration `000003`; wired into the API |
+| Database | PostgreSQL 18 (required for native `uuidv7()`; local development pinned to 18) | **In use** — identity/organisation schema in `000002`, auth/session tables in `000003`, RLS/roles foundation in `000004`; wired into the API |
 | Database driver | [`pgx`](https://github.com/jackc/pgx) v5 (`github.com/jackc/pgx/v5`) | **In use** — API pool/queries and migration driver |
-| Database migrations | [`golang-migrate`](https://github.com/golang-migrate/migrate) v4 | **In use** — via `cmd/migrate` (baseline, identity/organisation and authentication schema) |
+| Database migrations | [`golang-migrate`](https://github.com/golang-migrate/migrate) v4 | **In use** — via `cmd/migrate` (baseline, identity/organisation, authentication and RLS/tenant-isolation schema) |
 | Password hashing | [`golang.org/x/crypto`](https://pkg.go.dev/golang.org/x/crypto/argon2) Argon2id | **In use** — 64 MiB, 3 iterations, parallelism 2 |
 | Job coordination and caching | Redis | Planned |
 | Background workers | Go workers (same module) | Planned |
@@ -140,7 +141,7 @@ Proposed separation of responsibilities:
 - **Background execution** — workers that pick up trigger events and workflow runs from a queue, execute steps through connectors, persist execution state, apply retries and record results.
 - **Platform** — configuration, structured logging, observability and shared process concerns.
 
-Today only a thin slice exists: a single API process with a health endpoint, email/password authentication (registration, verification, login, logout, current user) and basic organisation lifecycle endpoints (create, list, resolve `X-Organisation-ID`) backed by PostgreSQL, plus the explicit migration command and the identity/organisation/auth schema. The schema supports global users, organisations, organisation-scoped memberships, opaque sessions and email verification tokens. Organisation access is checked in application middleware against PostgreSQL on every request, but invitations, role changes, organisation switching/deletion, tenant-scoped repositories, Row Level Security, Redis, connectors, workers and application workflows are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Today only a thin slice exists: a single API process with a health endpoint, email/password authentication (registration, verification, login, logout, current user) and basic organisation lifecycle endpoints (create, list, resolve `X-Organisation-ID`) backed by PostgreSQL, plus the explicit migration command and the identity/organisation/auth schema. The schema supports global users, organisations, organisation-scoped memberships, opaque sessions and email verification tokens. Application middleware resolves organisation context per request, and PostgreSQL RLS on `organisations`/`organisation_memberships` enforces transaction-scoped user/organisation context for the restricted runtime role. Invitations, role changes, organisation switching/deletion, tenant-scoped repositories for business tables, Redis, connectors, workers and application workflows are not implemented. The full proposal, including multi-tenancy, execution reliability, security and the local connector agent, is documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -167,7 +168,9 @@ setu/
 │   ├── 000002_identity_and_organisations.up.sql   # users, organisations, memberships
 │   ├── 000002_identity_and_organisations.down.sql
 │   ├── 000003_authentication.up.sql   # user_sessions, email_verification_tokens
-│   └── 000003_authentication.down.sql
+│   ├── 000003_authentication.down.sql
+│   ├── 000004_tenant_isolation_rls.up.sql   # RLS policies, context/SECURITY DEFINER functions, runtime grants
+│   └── 000004_tenant_isolation_rls.down.sql
 ├── docs/
 │   ├── PRODUCT.md               # Product brief: problem, market, hypotheses, MVP scope, discovery questions
 │   ├── ARCHITECTURE.md          # Technical architecture proposal
@@ -201,13 +204,15 @@ The Go module path `example.com/setu` is a temporary placeholder until the canon
 - `curl` (optional, for checking the health endpoint).
 - **PostgreSQL 18** for the API, migrations and database integration tests: Docker with Compose (Docker Desktop, Colima or OrbStack) or a local PostgreSQL 18 instance.
 
-The API requires `SETU_DATABASE_URL` pointing at a reachable, migrated PostgreSQL 18 database; it does not run migrations itself. Redis, Node.js and an environment file are not required (Go binaries do not load `.env`).
+The API requires `SETU_DATABASE_URL` for the restricted runtime role `setu_runtime` pointing at a reachable, migrated PostgreSQL 18 database; migration commands require a separate `SETU_MIGRATION_DATABASE_URL` for the schema-owning migration role. The API does not run migrations itself, and there is no fallback between the two URLs. Redis, Node.js and an environment file are not required (Go binaries do not load `.env`).
 
 ### Run the API
 
-Start PostgreSQL and export `SETU_DATABASE_URL` (see [PostgreSQL](#postgresql-local-development)), then apply migrations:
+Start PostgreSQL, provision the runtime role and export both database URLs (see [PostgreSQL](#postgresql-local-development)), then apply migrations with the migration role:
 
 ```sh
+export SETU_MIGRATION_DATABASE_URL='postgres://setu:<local-password>@localhost:5432/setu?sslmode=disable'
+export SETU_DATABASE_URL='postgres://setu_runtime:<runtime-password>@localhost:5432/setu?sslmode=disable'
 go run ./cmd/migrate up
 ```
 
@@ -263,14 +268,15 @@ Race-enabled unit tests:
 go test -race -count=1 ./...
 ```
 
-To run the integration tests, create a disposable PostgreSQL database whose name ends in `_test`, for example `setu_test`, then:
+To run the integration tests, create a disposable PostgreSQL database whose name ends in `_test` (for example `setu_test`), ensure the `setu_runtime` role exists, and set both the migration/admin test URL and the runtime test URL:
 
 ```sh
-SETU_TEST_DATABASE_URL='postgres://setu:replace-with-local-password@localhost:5432/setu_test?sslmode=disable' \
+SETU_TEST_DATABASE_URL='postgres://mainaksen@localhost:5432/setu_test?sslmode=disable' \
+SETU_TEST_RUNTIME_DATABASE_URL='postgres://setu_runtime@localhost:5432/setu_test?sslmode=disable' \
   go test -tags=integration -count=1 ./internal/platform/database
 ```
 
-Integration tests are safe by design: they refuse URLs whose database name does not end in `_test`, reset only the objects created by the tests (the migration state table, temporary probe tables and the five migrated tables including auth tables), and skip when `SETU_TEST_DATABASE_URL` is unset. Never point them at a shared or production database. They verify pool/migration behaviour, schema constraints and rollback, registration/verification/session lifecycle and concurrency, and an end-to-end HTTP auth flow. Do not run integration packages in parallel against the same test database. See [docs/DATABASE.md](docs/DATABASE.md) for details.
+Integration tests are safe by design: both URLs must target the same database whose name ends in `_test`; they reset only the objects created by the tests (the migration state table, temporary probe tables, functions/policies and the five migrated tables including auth tables), and skip when test URLs are unset. Never point them at a shared or production database. They verify pool/migration behaviour, schema constraints and rollback, registration/verification/session lifecycle and concurrency, RLS/transaction-context isolation (including pool reuse and concurrency), runtime role privileges and denial, runtime auth/organisation/CSRF HTTP flows, and an end-to-end HTTP auth flow. Do not run integration packages in parallel against the same test database. See [docs/DATABASE.md](docs/DATABASE.md) for details.
 
 ### Run Go vet
 
@@ -311,16 +317,22 @@ The API also loads the database variables below (failing fast if missing/invalid
 | `SETU_AUTH_VERIFICATION_TTL` | No | `24h` | Email verification token lifetime (Go duration, greater than zero). |
 | `SETU_AUTH_DEV_EMAIL_DIR` | No | empty | Development-only file outbox directory. Rejected when `SETU_ENV=production`. Creates the directory with mode `0700` if missing and writes mode-`0600` JSON files containing tokens; existing directories are not chmod-ed. Never use for production secrets. |
 
-**Database (`cmd/migrate`, `cmd/api`, `internal/platform/database`):**
+**Database (`cmd/api`, `internal/platform/database` runtime pool):**
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `SETU_DATABASE_URL` | Yes (for `cmd/api` and `cmd/migrate`) | — | PostgreSQL connection URL (`postgres://` or `postgresql://`) with a host and database name, for example `postgres://setu:password@localhost:5432/setu?sslmode=disable`. |
+| `SETU_DATABASE_URL` | Yes (for `cmd/api`) | — | PostgreSQL connection URL (`postgres://` or `postgresql://`) for the restricted runtime role `setu_runtime`, with a host and database name, for example `postgres://setu_runtime:password@localhost:5432/setu?sslmode=disable`. `cmd/api` refuses privileged runtime roles. |
 | `SETU_DATABASE_MAX_CONNS` | No | `10` | Maximum number of connections in the pool (whole number, at least `1`). |
 | `SETU_DATABASE_MIN_CONNS` | No | `0` | Minimum number of connections kept in the pool (whole number, at least `0`, not greater than `SETU_DATABASE_MAX_CONNS`). |
 | `SETU_DATABASE_MAX_CONN_LIFETIME` | No | `1h` | Maximum lifetime of a pooled connection, as a Go duration such as `30m` or `1h`. Must be greater than zero. |
 
-Database validation errors never include the connection URL or password. Unsupported URL schemes, missing host or database name, unknown connection parameters and invalid pool settings are rejected.
+**Migrations (`cmd/migrate`, `internal/platform/database` migration loader):**
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SETU_MIGRATION_DATABASE_URL` | Yes (for `cmd/migrate`) | — | PostgreSQL connection URL for the schema-owning migration role (the role that creates tables, policies and functions). There is no fallback to `SETU_DATABASE_URL`. |
+
+Database validation errors never include the connection URL or password. Unsupported URL schemes, missing host or database name, unknown connection parameters and invalid pool settings are rejected. The migration loader ignores the runtime pool variables; the runtime loader never reads `SETU_MIGRATION_DATABASE_URL`.
 
 **Local PostgreSQL container (`compose.yaml`, read from `.env` by Docker Compose):**
 
@@ -351,16 +363,27 @@ The API connects to PostgreSQL at startup; the database is also used by `cmd/mig
    docker compose ps
    ```
 
-3. Export the connection URL in your shell. Go binaries do not read `.env`:
+3. Provision the restricted runtime role in PostgreSQL. Run this once per cluster (it is a cluster-level role, not a database object). Replace `<runtime-password>` with a local-only password and use the same value in `SETU_DATABASE_URL`:
+
+   ```sh
+   psql "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable" \
+     -v runtime_password="$SETU_RUNTIME_DB_PASSWORD" \
+     -c "CREATE ROLE setu_runtime LOGIN PASSWORD :'runtime_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;"
+   ```
+
+   `setu_runtime` must exist before `000004_tenant_isolation_rls` is applied because its policies and grants reference the role. It must not be a member of the migration/owner role and must not own tables or have `BYPASSRLS`.
+
+4. Export both connection URLs in your shell. Go binaries do not read `.env`; `SETU_MIGRATION_DATABASE_URL` is for `cmd/migrate` and `SETU_DATABASE_URL` is for `cmd/api`:
 
    ```sh
    set -a; . ./.env; set +a
-   export SETU_DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable"
+   export SETU_MIGRATION_DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable"
+   export SETU_DATABASE_URL="postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable"
    ```
 
    If `5432` is already used by another PostgreSQL (for example a local Homebrew install), set `SETU_POSTGRES_PORT` to another port such as `55432` in `.env` before starting Compose. The container binds only to `127.0.0.1`.
 
-4. Apply migrations explicitly (never on API startup):
+5. Apply migrations explicitly with the migration role (never on API startup):
 
    ```sh
    go run ./cmd/migrate up
@@ -368,7 +391,7 @@ The API connects to PostgreSQL at startup; the database is also used by `cmd/mig
    go run ./cmd/migrate down 1
    ```
 
-   Applying migrations creates the identity/organisation tables (`000002`) and the auth/session and verification-token tables (`000003`). Start the API with `SETU_DATABASE_URL` exported. `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
+   Applying migrations creates the identity/organisation tables (`000002`), auth/session and verification-token tables (`000003`), and RLS policies/context functions/runtime grants (`000004`). Start the API with the runtime `SETU_DATABASE_URL` exported; `cmd/api` verifies that the connected role is restricted (`setu_runtime`) and fails fast otherwise. `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
 
 Data lives in the named volume `setu_postgres_data` and survives container restarts:
 
@@ -403,7 +426,7 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 | Phase | Focus | Status |
 | --- | --- | --- |
 | **P0** | **Product discovery and validation.** Interview manufacturers in candidate segments; validate problem severity, workflows, buying process, willingness to pay and connector feasibility. Exit with an evidence-backed initial segment, workflow set and connector list. | In progress |
-| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL foundation, versioned migrations, identity/organisation schema, email/password authentication with session management, and organisation creation/listing/context resolution are in place. Next: production email provider decision, credential encryption foundation, CI. | In progress (scaffold, PostgreSQL foundation, core schema, P1.1c authentication and P1.1d organisation lifecycle complete) |
+| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL foundation, versioned migrations, identity/organisation schema, email/password authentication with session management, organisation creation/listing/context resolution, and RLS/role-based tenant isolation foundation are in place. Next: production email provider decision, credential encryption foundation, CI. | In progress (scaffold, PostgreSQL foundation, core schema, P1.1c authentication, P1.1d organisation lifecycle and P1.1e database tenant-isolation foundation complete) |
 | **P2** | **Initial application connectors.** Connector contract and registry, first cloud connectors (Excel, Zoho Inventory) with OAuth, connection testing and initial triggers/actions. | Not started |
 | **P3** | **Workflow execution engine.** Workflow definitions and versioning, trigger management, field mapping, background workers, retries, failure classification, dead-letter handling, execution history and manual recovery. | Not started |
 | **P4** | **Local Tally connector.** Go local connector agent with outbound secure connection, TallyPrime integration, enrolment and revocation, and an end-to-end Tally workflow. | Not started |
@@ -421,7 +444,7 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 - No application integrations exist.
 - No workflow execution, background processing, retries or execution history exist.
 - PostgreSQL connection-pool, migration tooling, the identity/organisation schema (`users`, `organisations`, `organisation_memberships`) and authentication/session tables (`user_sessions`, `email_verification_tokens`) exist, and the API performs email/password registration, email verification, login, logout and current-user lookup with hashed passwords, hashed opaque session tokens, CSRF protection and in-process rate limits. It also supports creating an organisation with an initial active owner, listing the caller's active organisations and resolving an organisation context from `X-Organisation-ID`.
-- There is no production email provider yet (registration fails safely with `503` unless the development file outbox is configured outside production), no verification-resend or password-reset endpoints, and rate limits are per-process only. Organisation invitations, membership/role changes, ownership transfer, organisation switching/deletion, tenant-scoped repositories, Row Level Security, business-domain tables, Redis and frontend do not exist, so multi-tenancy is still incomplete: current organisation checks are application-level only and are not database-enforced tenant isolation.
+- There is no production email provider yet (registration fails safely with `503` unless the development file outbox is configured outside production), no verification-resend or password-reset endpoints, and rate limits are per-process only. Organisation invitations, membership/role changes, ownership transfer, organisation switching/deletion, tenant-scoped repositories for business tables, business-domain tables, Redis and frontend do not exist, so multi-tenancy is still incomplete: RLS and transaction-scoped context now protect the existing organisation/membership tables, but future tenant-owned tables still need policies and scoped repositories, and production security hardening/operations remain incomplete.
 - The market segments, ideal customer profile, workflows, MVP scope and connector choices in `docs/PRODUCT.md` are hypotheses awaiting validation.
 - The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation, PostgreSQL tooling and the core identity/organisation schema are implemented.
 

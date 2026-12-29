@@ -43,7 +43,7 @@ func migratedTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 		closeMigrator(t, m)
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 5, false)
+	assertMigrationVersion(t, m, 6, false)
 	closeMigrator(t, m)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -183,7 +183,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 5, false)
+	assertMigrationVersion(t, m, 6, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -196,6 +196,14 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000005Schema(t, ctx, pool)
+
+	// Rolling back 000006 restores the 000005 function definitions in place
+	// without removing organisation_invitations or any 000005 objects.
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) to 000005 error = %v", err)
+	}
+	assertMigrationVersion(t, m, 5, false)
 	assert000005Schema(t, ctx, pool)
 
 	// Rolling back 000005 must remove invitations/functions and leave 000004 intact.
@@ -245,20 +253,20 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 		t.Errorf("schema_migrations = (%d, %v), want (1, false)", version, dirty)
 	}
 
-	// Reapplying 000002 through 000005 on top of the baseline must succeed
+	// Reapplying 000002 through 000006 on top of the baseline must succeed
 	// and restore all schema objects.
 	if err := m.Up(); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 5, false)
+	assertMigrationVersion(t, m, 6, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
 	assert000005Schema(t, ctx, pool)
 
 	// Full rollback to no version and reapply from scratch also succeeds.
-	if err := m.Steps(-5); err != nil {
-		t.Fatalf("Steps(-5) error = %v", err)
+	if err := m.Steps(-6); err != nil {
+		t.Fatalf("Steps(-6) error = %v", err)
 	}
 	if v, dirty, err := m.Version(); !errors.Is(err, migrate.ErrNilVersion) {
 		t.Errorf("Version() after full down = (%d, %v, %v), want migrate.ErrNilVersion", v, dirty, err)
@@ -266,11 +274,12 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	assert000002ObjectsAbsent(t, ctx, pool)
 	assert000003ObjectsAbsent(t, ctx, pool)
 	assert000004ObjectsAbsent(t, ctx, pool)
+	assert000005ObjectsAbsent(t, ctx, pool)
 
 	if err := m.Up(); err != nil {
 		t.Fatalf("third Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 5, false)
+	assertMigrationVersion(t, m, 6, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
@@ -296,7 +305,7 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 5, false)
+	assertMigrationVersion(t, m, 6, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -309,8 +318,8 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	assert000004Schema(t, ctx, pool)
 	assert000005Schema(t, ctx, pool)
 
-	if err := m.Steps(-2); err != nil {
-		t.Fatalf("Steps(-2) to 000003 error = %v", err)
+	if err := m.Steps(-3); err != nil {
+		t.Fatalf("Steps(-3) to 000003 error = %v", err)
 	}
 	assertMigrationVersion(t, m, 3, false)
 	assert000005ObjectsAbsent(t, ctx, pool)
@@ -334,7 +343,7 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("reapply Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 5, false)
+	assertMigrationVersion(t, m, 6, false)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
 	assert000005Schema(t, ctx, pool)

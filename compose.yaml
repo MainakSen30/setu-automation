@@ -109,6 +109,6 @@ services:
 
 volumes:
   postgres_data:
-    name: setu_postgres_data
+    name: ${SETU_POSTGRES_VOLUME:-setu_postgres_data}
   dev_email_data:
-    name: setu_dev_email_data
+    name: ${SETU_DEV_EMAIL_VOLUME:-setu_dev_email_data}

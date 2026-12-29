@@ -2,8 +2,11 @@ name: CI
 
 on:
   pull_request:
+    # Must also cover setu-backend: PRs targeting a protected branch whose workflow is
+    # skipped by branch filtering stay Pending forever and block merging.
     branches:
       - main
+      - setu-backend
   push:
     branches:
       - main
@@ -17,7 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GO_VERSION: '1.26.1'
+  GO_VERSION: '1.26.12'
 
 jobs:
   go-quality:
@@ -343,7 +346,7 @@ jobs:
           echo "API health endpoint did not return expected response" >&2
           exit 1
 
-      - name: Scan runtime image with Trivy (report-only)
+      - name: Scan runtime image with Trivy (blocking)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}
@@ -353,8 +356,7 @@ jobs:
           scanners: vuln
           version: v0.70.0
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: '0'
+          exit-code: '1'
           hide-progress: 'true'
 
       - name: Add Trivy report to job summary
@@ -565,7 +567,7 @@ jobs:
       - name: Install govulncheck (pinned)
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
-      - name: Run govulncheck (documented report-only findings policy)
+      - name: Run govulncheck (blocking)
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/govulncheck.txt"
@@ -575,25 +577,21 @@ jobs:
           set -e
           cat "$log"
 
-          case "$rc" in
-              0)
-                  echo "govulncheck found no known vulnerabilities in reachable symbols." >> "$GITHUB_STEP_SUMMARY"
-                  ;;
-              3)
-                  echo "::warning::govulncheck reported vulnerabilities; see job summary. Triage policy is documented in docs/LOCAL_DEVELOPMENT.md."
-                  {
-                      echo "## govulncheck findings (report-only)"
-                      echo
-                      echo '```text'
-                      grep -E '^(Vulnerability #|    Found in:|    Fixed in:|  More info:)' "$log" || true
-                      echo '```'
-                  } >> "$GITHUB_STEP_SUMMARY"
-                  ;;
-              *)
-                  echo "govulncheck failed to execute (exit code $rc)" >&2
-                  exit "$rc"
-                  ;;
-          esac
+          if [ "$rc" -eq 0 ]; then
+              echo "govulncheck found no known vulnerabilities in reachable symbols." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+          fi
+
+          # Blocking on advisories (exit 3) and scanner execution errors alike.
+          echo "::error::govulncheck reported vulnerabilities or failed (exit code $rc); see job summary."
+          {
+              echo "## govulncheck failed (exit code $rc)"
+              echo
+              echo '```text'
+              cat "$log"
+              echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
 
   dependency-review:
     name: Dependency review

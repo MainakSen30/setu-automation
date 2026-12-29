@@ -16,6 +16,7 @@ type requiredPrivilege struct {
 var runtimeTablePrivileges = []requiredPrivilege{
 	{"public.organisations", "SELECT"},
 	{"public.organisation_memberships", "SELECT"},
+	{"public.organisation_invitations", "SELECT"},
 	{"public.users", "SELECT"},
 	{"public.users", "INSERT"},
 	{"public.users", "UPDATE"},
@@ -71,14 +72,14 @@ func VerifyRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("runtime database role %q must not own tables in schema public", roleName)
 	}
 
-	tenantRLS = make(map[string]bool, 2)
+	tenantRLS = make(map[string]bool, 3)
 	rows, err := pool.Query(ctx, `
 		SELECT c.relname, c.relrowsecurity
 		FROM pg_catalog.pg_class c
 		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = 'public'
 		  AND c.relkind IN ('r', 'p')
-		  AND c.relname IN ('organisations', 'organisation_memberships')
+		  AND c.relname IN ('organisations', 'organisation_memberships', 'organisation_invitations')
 	`)
 	if err != nil {
 		return fmt.Errorf("read tenant table security flags: %w", err)
@@ -97,7 +98,7 @@ func VerifyRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("iterate tenant table security flags: %w", err)
 	}
 	rows.Close()
-	for _, table := range []string{"organisations", "organisation_memberships"} {
+	for _, table := range []string{"organisations", "organisation_memberships", "organisation_invitations"} {
 		enabled, ok := tenantRLS[table]
 		if !ok {
 			return fmt.Errorf("required table public.%s does not exist; run migrations", table)
@@ -120,18 +121,28 @@ func VerifyRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 	}
 
-	var canCreate bool
-	if err := pool.QueryRow(ctx, `
-		SELECT pg_catalog.has_function_privilege(
-		    current_user,
-		    'public.setu_create_organisation(text, text)',
-		    'EXECUTE'
-		)
-	`).Scan(&canCreate); err != nil {
-		return fmt.Errorf("check runtime organisation creation privilege: %w", err)
-	}
-	if !canCreate {
-		return fmt.Errorf("runtime database role %q is missing EXECUTE privilege on public.setu_create_organisation(text, text)", roleName)
+	for _, signature := range []string{
+		"public.setu_create_organisation(text, text)",
+		"public.setu_current_organisation_role(uuid)",
+		"public.setu_list_organisation_members()",
+		"public.setu_create_invitation(text, text, bytea, integer)",
+		"public.setu_revoke_invitation(uuid)",
+		"public.setu_update_membership_role(uuid, text)",
+		"public.setu_suspend_membership(uuid)",
+		"public.setu_reactivate_membership(uuid)",
+		"public.setu_remove_membership(uuid)",
+		"public.setu_transfer_ownership(uuid)",
+		"public.setu_accept_invitation(bytea)",
+	} {
+		var canExecute bool
+		if err := pool.QueryRow(ctx, `
+			SELECT pg_catalog.has_function_privilege(current_user, $1, 'EXECUTE')
+		`, signature).Scan(&canExecute); err != nil {
+			return fmt.Errorf("check runtime privilege on %s: %w", signature, err)
+		}
+		if !canExecute {
+			return fmt.Errorf("runtime database role %q is missing EXECUTE privilege on %s", roleName, signature)
+		}
 	}
 
 	return nil

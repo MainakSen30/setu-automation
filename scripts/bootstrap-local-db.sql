@@ -78,18 +78,38 @@ BEGIN
         JOIN pg_catalog.pg_roles AS r ON r.oid = c.relowner
         WHERE n.nspname = 'public'
           AND r.rolname = current_user
-          AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+          AND c.relkind IN ('r', 'p', 'v', 'm')
     LOOP
         EXECUTE format(
             'ALTER %s public.%I OWNER TO setu_migration',
             CASE obj.relkind
                 WHEN 'v' THEN 'VIEW'
                 WHEN 'm' THEN 'MATERIALIZED VIEW'
-                WHEN 'S' THEN 'SEQUENCE'
                 ELSE 'TABLE'
             END,
             obj.relname
         );
+    END LOOP;
+
+    -- Linked sequences (serial/identity) change owner with their table; only
+    -- standalone sequences can be altered directly with ALTER SEQUENCE.
+    FOR obj IN
+        SELECT c.relname
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_roles AS r ON r.oid = c.relowner
+        WHERE n.nspname = 'public'
+          AND r.rolname = current_user
+          AND c.relkind = 'S'
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.classid = 'pg_class'::regclass
+                AND d.objid = c.oid
+                AND d.refclassid = 'pg_class'::regclass
+                AND d.deptype IN ('a', 'i')
+          )
+    LOOP
+        EXECUTE format('ALTER SEQUENCE public.%I OWNER TO setu_migration', obj.relname);
     END LOOP;
 
     FOR obj IN

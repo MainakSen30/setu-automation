@@ -1,0 +1,23 @@
+# Keep build context limited to Go sources, module files and migrations.
+.git
+.gitignore
+.dockerignore
+.env
+.env.*
+README.md
+compose.yaml
+Makefile
+docs
+web
+scripts
+bin
+dist
+coverage.out
+coverage.html
+*.test
+*.out
+*.pem
+*.key
+.DS_Store
+.idea
+.vscode

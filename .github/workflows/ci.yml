@@ -2,9 +2,11 @@ name: CI
 
 on:
   pull_request:
+    branches:
+      - main
   push:
     branches:
-      - setu-backend
+      - main
   workflow_dispatch:
 
 permissions:

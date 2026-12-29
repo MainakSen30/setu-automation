@@ -181,13 +181,20 @@ setu/
 ├── docs/
 │   ├── PRODUCT.md               # Product brief: problem, market, hypotheses, MVP scope, discovery questions
 │   ├── ARCHITECTURE.md          # Technical architecture proposal
-│   └── DATABASE.md              # PostgreSQL setup, pool usage, migrations, schema and tests
+│   ├── DATABASE.md              # PostgreSQL setup, pool usage, migrations, schema and tests
+│   └── LOCAL_DEVELOPMENT.md     # Docker Compose/Colima local workflow, role bootstrap and tests
+├── scripts/
+│   ├── bootstrap-local-db.sql   # Idempotent local role/schema-owner bootstrap (development only)
+│   └── create-test-db.sql       # Creates the disposable setu_test database for integration tests
 ├── web/
 │   └── README.md                # Frontend placeholder — Next.js app not initialised yet
+├── .dockerignore                # Build-context excludes (secrets, git, non-image files)
 ├── .editorconfig                # Editor formatting conventions
 ├── .env.example                 # Local development variable placeholders (copy to .env)
 ├── .gitignore                   # Ignored build artefacts, local secrets and tooling files
-├── compose.yaml                 # Local PostgreSQL container (development only)
+├── Dockerfile                   # Multi-stage static build; minimal non-root runtime image
+├── Makefile                     # Convenience targets for the local Docker Compose workflow
+├── compose.yaml                 # Local PostgreSQL, bootstrap, migration and API services
 ├── go.mod                       # Go module definition (`example.com/setu`)
 ├── go.sum                       # Go dependency checksums
 └── README.md                    # This document
@@ -210,16 +217,48 @@ The Go module path `example.com/setu` is a temporary placeholder until the canon
 - **Go 1.26.1 or newer** (required by the `go` directive in `go.mod`).
 - `curl` (optional, for checking the health endpoint).
 - **PostgreSQL 18** for the API, migrations and database integration tests: Docker with Compose (Docker Desktop, Colima or OrbStack) or a local PostgreSQL 18 instance.
+- `make` (optional; wraps the Docker Compose commands).
 
-The API requires `SETU_DATABASE_URL` for the restricted runtime role `setu_runtime` pointing at a reachable, migrated PostgreSQL 18 database; migration commands require a separate `SETU_MIGRATION_DATABASE_URL` for the schema-owning migration role. The API does not run migrations itself, and there is no fallback between the two URLs. Redis, Node.js and an environment file are not required (Go binaries do not load `.env`).
+The API requires `SETU_DATABASE_URL` for the restricted runtime role `setu_runtime` pointing at a reachable, migrated PostgreSQL 18 database; migration commands require a separate `SETU_MIGRATION_DATABASE_URL` for the schema-owning migration role `setu_migration`. The API does not run migrations itself, and there is no fallback between the two URLs. Redis, Node.js and an environment file are not required for host-side Go binaries (they do not load `.env`). The containerised workflow reads local settings from `.env` via Docker Compose. See [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md) for the complete local guide.
 
-### Run the API
+### Run the containerised stack (Docker Compose / Colima)
 
-Start PostgreSQL, provision the runtime role and export both database URLs (see [PostgreSQL](#postgresql-local-development)), then apply migrations with the migration role:
+The repository includes a multi-stage `Dockerfile` producing a minimal non-root runtime image with both `setu-api` and `setu-migrate`, and a local `compose.yaml` with PostgreSQL, idempotent role bootstrap, explicit migrations and the API. This is a local development setup, not production deployment infrastructure.
 
 ```sh
-export SETU_MIGRATION_DATABASE_URL='postgres://setu:<local-password>@localhost:5432/setu?sslmode=disable'
-export SETU_DATABASE_URL='postgres://setu_runtime:<runtime-password>@localhost:5432/setu?sslmode=disable'
+# With Colima (Docker Desktop/OrbStack work via their contexts)
+colima start
+docker context show   # expect: colima
+
+cp .env.example .env
+chmod 600 .env
+# Replace the local-only URL-safe passwords in .env (for example: openssl rand -hex 24)
+
+make build              # docker compose build
+make db-up              # docker compose up -d postgres
+make bootstrap          # docker compose run --rm bootstrap (idempotent; provisions roles)
+make migrate ARGS="up"  # docker compose run --rm migrate up (explicit; never on API startup)
+make api-up             # docker compose up -d api
+make ps
+curl -i http://127.0.0.1:8090/health
+make logs               # docker compose logs -f api
+```
+
+- **Roles:** `POSTGRES_USER` is the local bootstrap/admin role used only by the PostgreSQL container and bootstrap script. The bootstrap script creates or updates the dedicated schema-owning `setu_migration` role and the restricted `setu_runtime` role (no superuser/createdb/createrole/inherit/replication/bypassrls; not a member of the migration role; owns no tables). It is safe to re-run and never runs migrations.
+- **Credential separation:** the `api` container receives only the runtime URL (`SETU_DATABASE_URL` for `setu_runtime`). The `migrate` container receives only `SETU_MIGRATION_DATABASE_URL` for `setu_migration`. API/migration containers never receive `POSTGRES_PASSWORD` or each other's credentials.
+- **Migrations are explicit:** run them through the `migrate` service or `go run ./cmd/migrate up` as above; never automatically at API startup. The API verifies the runtime role and fails fast if migrations are missing or if it is given a privileged role.
+- **Stop safely:** `make stop` / `docker compose stop` keeps data; `make down` / `docker compose down` removes containers and network but keeps the named volume `setu_postgres_data`. **`docker compose down -v` deletes the local database volume and all local data — never use it as normal shutdown.** See [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md) for persistence, reset, security notes and troubleshooting.
+
+### Run the API directly with Go
+
+After the local roles and migrated database exist (via the container workflow above or a local PostgreSQL 18 instance — see [PostgreSQL](#postgresql-local-development)), export both database URLs and run Go commands:
+
+```sh
+set -a; . ./.env; set +a
+# For a local PostgreSQL outside Compose (or a host build), use the roles created by bootstrap:
+export SETU_MIGRATION_DATABASE_URL="postgres://setu_migration:${SETU_MIGRATION_DB_PASSWORD}@localhost:${SETU_POSTGRES_PORT:-5432}/${POSTGRES_DB:-setu}?sslmode=disable"
+export SETU_DATABASE_URL="postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD}@localhost:${SETU_POSTGRES_PORT:-5432}/${POSTGRES_DB:-setu}?sslmode=disable"
+
 go run ./cmd/migrate up
 ```
 
@@ -275,13 +314,25 @@ Race-enabled unit tests:
 go test -race -count=1 ./...
 ```
 
-To run the integration tests, create a disposable PostgreSQL database whose name ends in `_test` (for example `setu_test`), ensure the `setu_runtime` role exists, and set both the migration/admin test URL and the runtime test URL:
+To run the integration tests against the local containerised PostgreSQL (after `make bootstrap`), create the disposable `_test` database owned by `setu_migration` and run the tests with both disposable URLs:
 
 ```sh
-SETU_TEST_DATABASE_URL='postgres://mainaksen@localhost:5432/setu_test?sslmode=disable' \
-SETU_TEST_RUNTIME_DATABASE_URL='postgres://setu_runtime@localhost:5432/setu_test?sslmode=disable' \
+make test-db
+make test-integration
+```
+
+The equivalent manual step creates `setu_test` in the running container and runs Go with the migration and runtime test URLs:
+
+```sh
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1' < scripts/create-test-db.sql
+
+set -a; . ./.env; set +a
+SETU_TEST_DATABASE_URL="postgres://setu_migration:${SETU_MIGRATION_DB_PASSWORD}@localhost:${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
+SETU_TEST_RUNTIME_DATABASE_URL="postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD}@localhost:${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
   go test -tags=integration -count=1 ./internal/platform/database
 ```
+
+For an existing local PostgreSQL 18 instance, create a disposable `_test` database owned by the migration role and use the same role split.
 
 Integration tests are safe by design: both URLs must target the same database whose name ends in `_test`; they reset only the objects created by the tests (the migration state table, temporary probe tables, functions/policies and the six migrated tables including auth and invitation tables), and skip when test URLs are unset. Never point them at a shared or production database. They verify pool/migration behaviour, schema constraints and rollback, registration/verification/session lifecycle and concurrency, membership/invitation lifecycle and permission matrix, token secrecy, concurrent acceptance/transfer/last-owner protection, RLS/transaction-context isolation (including pool reuse and concurrency), runtime role privileges and denial, runtime auth/organisation/membership/invitation/CSRF HTTP flows, and an end-to-end HTTP auth flow. Do not run integration packages in parallel against the same test database. See [docs/DATABASE.md](docs/DATABASE.md) for details.
 
@@ -342,72 +393,78 @@ The API also loads the database variables below (failing fast if missing/invalid
 
 Database validation errors never include the connection URL or password. Unsupported URL schemes, missing host or database name, unknown connection parameters and invalid pool settings are rejected. The migration loader ignores the runtime pool variables; the runtime loader never reads `SETU_MIGRATION_DATABASE_URL`.
 
-**Local PostgreSQL container (`compose.yaml`, read from `.env` by Docker Compose):**
+**Local Docker Compose stack (`compose.yaml`, read from `.env` by Docker Compose):**
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `POSTGRES_USER` | `setu` | Database role created in the container. |
-| `POSTGRES_PASSWORD` | Required (no default) | Role password. Set a local-only value in `.env`; never reuse a real credential. |
+| `POSTGRES_USER` | `setu` | Local bootstrap/admin role created in the PostgreSQL container. Used only by PostgreSQL and the one-shot `bootstrap` service; not passed to the API or migration containers. |
+| `POSTGRES_PASSWORD` | Required (no default) | Local-only password for the bootstrap/admin role. Never reuse a real credential. |
 | `POSTGRES_DB` | `setu` | Database created in the container. |
 | `SETU_POSTGRES_PORT` | `5432` | Host port (bound to `127.0.0.1`) mapped to PostgreSQL. Change it if `5432` is already in use. |
+| `SETU_API_PORT` | `8090` | Host port (bound to `127.0.0.1`) mapped to the API container's port `8090`. |
+| `SETU_MIGRATION_DB_PASSWORD` | Required (no default) | Local-only password for the schema-owning `setu_migration` role, used by `bootstrap` and the one-shot `migrate` service (never passed to the API). |
+| `SETU_RUNTIME_DB_PASSWORD` | Required (no default) | Local-only password for the restricted `setu_runtime` role, used by `bootstrap` and the `api` service (never passed to the migration container). |
+| `SETU_ENV`, `SETU_AUTH_COOKIE_SECURE`, `SETU_INVITATION_TTL` | `development`, `false`, `168h` | Local API overrides from `.env` for plain-HTTP development only. |
+| `SETU_MIGRATION_DATABASE_URL`, `SETU_DATABASE_URL` | — | Host-side Go commands only; Compose builds in-container URLs using hostname `postgres`. |
 
-These settings are for local development only. Configuration for Redis, secrets and telemetry will be added alongside those features and documented here.
+These settings are for local development only. Use URL-safe local passwords (letters, digits, `-`, `_`) because Compose interpolates them into database URLs. `.env` is ignored by Git; keep it mode `0600`. Container credentials are local-only and visible to the local Docker daemon. Configuration for Redis, production secrets and telemetry will be added alongside those features and documented here.
 
 ### PostgreSQL (local development)
 
-The API connects to PostgreSQL at startup; the database is also used by `cmd/migrate` and the integration tests. The local container is for development only and is not suitable for production.
+The API connects to PostgreSQL at startup; the database is also used by `cmd/migrate` and the integration tests. The local Compose stack is for development only and is not suitable for production.
 
-1. Copy the template and set a local-only password in `.env` (ignored by Git):
+1. Copy the template, restrict permissions and set local-only passwords in `.env` (ignored by Git). `POSTGRES_PASSWORD` is the local bootstrap/admin role password; `SETU_MIGRATION_DB_PASSWORD` and `SETU_RUNTIME_DB_PASSWORD` are for the dedicated schema-owning migration role and restricted runtime role. Keep `SETU_MIGRATION_DATABASE_URL` and `SETU_DATABASE_URL` in sync for host-side Go commands, and use URL-safe local-only values:
 
    ```sh
    cp .env.example .env
-   # Edit POSTGRES_PASSWORD in .env and keep SETU_DATABASE_URL in sync.
+   chmod 600 .env
+   # Replace placeholders; e.g. generate local values with: openssl rand -hex 24
    ```
 
-2. Start PostgreSQL 18 with Docker Compose (Docker Desktop, Colima or OrbStack). With Colima, run `colima start` first:
+2. Start Colima (or make another Docker context active) and start PostgreSQL 18 with Docker Compose:
 
    ```sh
-   docker compose up -d
-   docker compose ps
+   colima start
+   docker context show   # expect: colima
+   docker compose up -d postgres
+   docker compose ps     # wait for (healthy)
    ```
 
-3. Provision the restricted runtime role in PostgreSQL. Run this once per cluster (it is a cluster-level role, not a database object). Replace `<runtime-password>` with a local-only password and use the same value in `SETU_DATABASE_URL`:
+   The container binds only to `127.0.0.1` and waits until `pg_isready` passes its health check. If host port `5432` is already occupied by another PostgreSQL instance, set `SETU_POSTGRES_PORT` in `.env` (for example `55432`) before starting Compose and use that port in host-side URLs.
+
+3. Provision local roles idempotently with the one-shot bootstrap service. It creates/updates the dedicated `setu_migration` role (schema/database owner, owner of migrated objects) and the restricted `setu_runtime` role (not a member of the migration role, owns no tables, no superuser/createdb/createrole/inherit/replication/bypassrls), and transfers local public schema/object ownership to `setu_migration`. Passwords are read via environment variables and SQL-quoted by `psql`; no shell interpolation is used. Re-running is safe and updates role passwords from `.env`. It never runs migrations and never creates production roles.
 
    ```sh
-   psql "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable" \
-     -v runtime_password="$SETU_RUNTIME_DB_PASSWORD" \
-     -c "CREATE ROLE setu_runtime LOGIN PASSWORD :'runtime_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;"
+   docker compose run --rm bootstrap   # or: make bootstrap
    ```
 
-   `setu_runtime` must exist before `000004_tenant_isolation_rls` is applied because its policies and grants reference the role. It must not be a member of the migration/owner role and must not own tables or have `BYPASSRLS`.
+   `setu_runtime` must exist before `000004_tenant_isolation_rls` is applied because policies and grants reference it.
 
-4. Export both connection URLs in your shell. Go binaries do not read `.env`; `SETU_MIGRATION_DATABASE_URL` is for `cmd/migrate` and `SETU_DATABASE_URL` is for `cmd/api`:
+4. Apply migrations explicitly with the migration role (never on API startup):
 
    ```sh
-   set -a; . ./.env; set +a
-   export SETU_MIGRATION_DATABASE_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable"
-   export SETU_DATABASE_URL="postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD}@localhost:${SETU_POSTGRES_PORT}/${POSTGRES_DB}?sslmode=disable"
+   docker compose run --rm migrate up       # or: make migrate ARGS="up"
+   docker compose run --rm migrate version  # or: make migrate ARGS="version"
+   docker compose run --rm migrate down 1   # deliberate rollback; can remove data
    ```
 
-   If `5432` is already used by another PostgreSQL (for example a local Homebrew install), set `SETU_POSTGRES_PORT` to another port such as `55432` in `.env` before starting Compose. The container binds only to `127.0.0.1`.
+   The `migrate` container receives only `SETU_MIGRATION_DATABASE_URL` (built from `setu_migration` credentials); the `api` container receives only `SETU_DATABASE_URL` (built from `setu_runtime` credentials). Migrations create the identity/organisation tables (`000002`), auth/session and verification-token tables (`000003`), RLS policies/context functions/runtime grants (`000004`), and the invitation table with membership/invitation functions and runtime grants (`000005`). Start the API with the runtime URL; `cmd/api` verifies that the connected role is restricted and fails fast otherwise. `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
 
-5. Apply migrations explicitly with the migration role (never on API startup):
+5. Start the API container (or run the Go API directly with exported env vars as above):
 
    ```sh
-   go run ./cmd/migrate up
-   go run ./cmd/migrate version
-   go run ./cmd/migrate down 1
+   docker compose up -d api   # or: make api-up
+   curl -i http://127.0.0.1:8090/health
+   docker compose logs -f api # or: make logs
    ```
 
-   Applying migrations creates the identity/organisation tables (`000002`), auth/session and verification-token tables (`000003`), RLS policies/context functions/runtime grants (`000004`), and the invitation table with membership/invitation functions and runtime grants (`000005`). Start the API with the runtime `SETU_DATABASE_URL` exported; `cmd/api` verifies that the connected role is restricted (`setu_runtime`) and fails fast otherwise. `down` runs the matching `.down.sql` files and can remove data; use it deliberately.
+Data lives in the named volume `setu_postgres_data` and survives ordinary restarts; development emails live in `setu_dev_email_data`:
 
-Data lives in the named volume `setu_postgres_data` and survives container restarts:
+- `docker compose stop` / `make stop` — stop containers, keep data.
+- `docker compose down` / `make down` — remove containers and network, keep volumes.
+- `docker compose down -v` — remove containers and **delete the local data volumes**. This destroys local database data; never use it as normal shutdown.
 
-- `docker compose stop` — stop the container, keep data.
-- `docker compose down` — remove the container and network, keep data.
-- `docker compose down -v` — remove the container and delete the local data volume (local development only).
-
-See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, integration tests and troubleshooting.
+For a local PostgreSQL 18 instance outside Compose, create a migration role/owner database and `setu_runtime` with the same restrictions, then point the URLs at them. See [docs/DATABASE.md](docs/DATABASE.md) and [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md) for migration commands, pool usage, integration tests, security notes and troubleshooting.
 
 ### Frontend
 
@@ -463,4 +520,5 @@ See [docs/DATABASE.md](docs/DATABASE.md) for migration commands, pool usage, int
 - [docs/PRODUCT.md](docs/PRODUCT.md) — product brief, customer hypotheses, MVP scope and discovery questions.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — current auth implementation and proposed technical architecture, multi-tenancy, execution reliability, security and local connector design.
 - [docs/DATABASE.md](docs/DATABASE.md) — PostgreSQL local setup, configuration, pool usage, migrations, schema (including auth tables), tests and troubleshooting.
+- [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md) — Docker Compose/Colima local workflow, role bootstrap, credential separation, persistence and tests.
 - [web/README.md](web/README.md) — frontend placeholder and planned scope.

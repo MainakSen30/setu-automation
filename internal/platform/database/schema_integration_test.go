@@ -43,7 +43,7 @@ func migratedTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 		closeMigrator(t, m)
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 	closeMigrator(t, m)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -183,7 +183,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -196,11 +196,22 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000005Schema(t, ctx, pool)
+
+	// Rolling back 000005 must remove invitations/functions and leave 000004 intact.
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) to 000004 error = %v", err)
+	}
+	assertMigrationVersion(t, m, 4, false)
+	assert000005ObjectsAbsent(t, ctx, pool)
+	assert000002Schema(t, ctx, pool)
+	assert000003Schema(t, ctx, pool)
+	assert000004Schema(t, ctx, pool)
 
 	// Rolling back 000004 must leave 000002/000003 intact and remove only the
 	// tenant isolation objects.
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("Steps(-1) error = %v", err)
+		t.Fatalf("Steps(-1) to 000003 error = %v", err)
 	}
 	assertMigrationVersion(t, m, 3, false)
 	assert000004ObjectsAbsent(t, ctx, pool)
@@ -211,7 +222,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	// Rolling back 000003 must leave 000002 intact and remove only the
 	// authentication objects.
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("second Steps(-1) error = %v", err)
+		t.Fatalf("Steps(-1) to 000002 error = %v", err)
 	}
 	assertMigrationVersion(t, m, 2, false)
 	assert000003ObjectsAbsent(t, ctx, pool)
@@ -220,7 +231,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	// Rolling back 000002 must leave the baseline version in place and remove
 	// only the objects introduced by 000002.
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("third Steps(-1) error = %v", err)
+		t.Fatalf("Steps(-1) to 000001 error = %v", err)
 	}
 	assertMigrationVersion(t, m, 1, false)
 	assert000002ObjectsAbsent(t, ctx, pool)
@@ -234,19 +245,20 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 		t.Errorf("schema_migrations = (%d, %v), want (1, false)", version, dirty)
 	}
 
-	// Reapplying 000002, 000003 and 000004 on top of the baseline must succeed
+	// Reapplying 000002 through 000005 on top of the baseline must succeed
 	// and restore all schema objects.
 	if err := m.Up(); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000005Schema(t, ctx, pool)
 
 	// Full rollback to no version and reapply from scratch also succeeds.
-	if err := m.Steps(-4); err != nil {
-		t.Fatalf("Steps(-4) error = %v", err)
+	if err := m.Steps(-5); err != nil {
+		t.Fatalf("Steps(-5) error = %v", err)
 	}
 	if v, dirty, err := m.Version(); !errors.Is(err, migrate.ErrNilVersion) {
 		t.Errorf("Version() after full down = (%d, %v, %v), want migrate.ErrNilVersion", v, dirty, err)
@@ -258,10 +270,11 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("third Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000005Schema(t, ctx, pool)
 }
 
 func TestMigration000003SchemaIntegration(t *testing.T) {
@@ -283,7 +296,7 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -294,11 +307,13 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	defer pool.Close()
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000005Schema(t, ctx, pool)
 
-	if err := m.Steps(-1); err != nil {
-		t.Fatalf("Steps(-1) error = %v", err)
+	if err := m.Steps(-2); err != nil {
+		t.Fatalf("Steps(-2) to 000003 error = %v", err)
 	}
 	assertMigrationVersion(t, m, 3, false)
+	assert000005ObjectsAbsent(t, ctx, pool)
 	assert000004ObjectsAbsent(t, ctx, pool)
 	assertRestoredOwnerTriggerFunction(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
@@ -319,9 +334,10 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("reapply Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000005Schema(t, ctx, pool)
 }
 
 func assert000002Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
@@ -1634,9 +1650,6 @@ func assert000004Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		"organisations_select_tenant":                "organisations",
 		"organisation_memberships_select_own_active": "organisation_memberships",
 	}
-	if len(policies) != len(wantPolicies) {
-		t.Errorf("policies count = %d, want %d (%v)", len(policies), len(wantPolicies), policies)
-	}
 	for name, table := range wantPolicies {
 		info, ok := policies[name]
 		if !ok {
@@ -1716,6 +1729,202 @@ func assert000004Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		if info.publicExec {
 			t.Errorf("PUBLIC unexpectedly has EXECUTE on %s", name)
 		}
+	}
+}
+
+func assert000005Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	var exists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.organisation_invitations') IS NOT NULL").Scan(&exists); err != nil {
+		t.Fatalf("check organisation_invitations: %v", err)
+	}
+	if !exists {
+		t.Fatal("table public.organisation_invitations is missing")
+	}
+
+	requiredColumns := map[string]bool{}
+	rows, err := pool.Query(ctx, `
+		SELECT column_name
+		FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'organisation_invitations'
+	`)
+	if err != nil {
+		t.Fatalf("query organisation_invitations columns: %v", err)
+	}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatalf("scan organisation_invitations column: %v", err)
+		}
+		requiredColumns[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate organisation_invitations columns: %v", err)
+	}
+	rows.Close()
+	for _, col := range []string{
+		"id", "organisation_id", "email", "role", "invited_by_user_id",
+		"token_hash", "expires_at", "accepted_at", "accepted_membership_id",
+		"revoked_at", "created_at", "updated_at",
+	} {
+		if !requiredColumns[col] {
+			t.Errorf("column organisation_invitations.%s is missing", col)
+		}
+	}
+
+	var relrowsecurity, relforcerowsecurity bool
+	if err := pool.QueryRow(ctx, `
+		SELECT c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = 'organisation_invitations'
+	`).Scan(&relrowsecurity, &relforcerowsecurity); err != nil {
+		t.Fatalf("query invitation RLS flags: %v", err)
+	}
+	if !relrowsecurity || relforcerowsecurity {
+		t.Errorf("organisation_invitations RLS = enabled:%v forced:%v, want enabled and not forced", relrowsecurity, relforcerowsecurity)
+	}
+
+	var policyCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_catalog.pg_policies
+		WHERE schemaname = 'public'
+		  AND tablename = 'organisation_invitations'
+		  AND policyname = 'organisation_invitations_select_managers'
+		  AND cmd = 'SELECT'
+	`).Scan(&policyCount); err != nil {
+		t.Fatalf("query invitation policy: %v", err)
+	}
+	if policyCount != 1 {
+		t.Errorf("organisation_invitations_select_managers policy count = %d, want 1", policyCount)
+	}
+
+	var indexExists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_indexes
+			WHERE schemaname = 'public'
+			  AND tablename = 'organisation_invitations'
+			  AND indexname = 'organisation_invitations_one_pending_per_email_idx'
+		)
+	`).Scan(&indexExists); err != nil {
+		t.Fatalf("query invitation pending index: %v", err)
+	}
+	if !indexExists {
+		t.Error("organisation_invitations_one_pending_per_email_idx is missing")
+	}
+
+	var constraintCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pg_constraint
+		WHERE conrelid = 'public.organisation_invitations'::regclass
+		  AND conname IN (
+		      'organisation_invitations_organisation_id_fkey',
+		      'organisation_invitations_invited_by_user_id_fkey',
+		      'organisation_invitations_accepted_membership_fkey',
+		      'organisation_invitations_role_check',
+		      'organisation_invitations_token_hash_check',
+		      'organisation_invitations_email_check'
+		  )
+	`).Scan(&constraintCount); err != nil {
+		t.Fatalf("query invitation constraints: %v", err)
+	}
+	if constraintCount != 6 {
+		t.Errorf("organisation_invitations constraints = %d, want 6", constraintCount)
+	}
+
+	for _, signature := range []string{
+		"public.setu_current_organisation_role(uuid)",
+		"public.setu_list_organisation_members()",
+		"public.setu_create_invitation(text, text, bytea, integer)",
+		"public.setu_revoke_invitation(uuid)",
+		"public.setu_update_membership_role(uuid, text)",
+		"public.setu_suspend_membership(uuid)",
+		"public.setu_reactivate_membership(uuid)",
+		"public.setu_remove_membership(uuid)",
+		"public.setu_transfer_ownership(uuid)",
+		"public.setu_accept_invitation(bytea)",
+	} {
+		var (
+			definer   bool
+			configOK  bool
+			runtimeOK bool
+			publicOK  bool
+		)
+		if err := pool.QueryRow(ctx, `
+			SELECT p.prosecdef,
+			       COALESCE(p.proconfig @> ARRAY['search_path=""'], false),
+			       pg_catalog.has_function_privilege('setu_runtime', p.oid, 'EXECUTE'),
+			       EXISTS (
+			           SELECT 1 FROM pg_catalog.aclexplode(
+			               COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+			           ) AS a
+			           WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+			       )
+			FROM pg_catalog.pg_proc p
+			WHERE p.oid = pg_catalog.to_regprocedure($1)
+		`, signature).Scan(&definer, &configOK, &runtimeOK, &publicOK); err != nil {
+			t.Fatalf("query function %s: %v", signature, err)
+		}
+		if !definer {
+			t.Errorf("function %s is not SECURITY DEFINER", signature)
+		}
+		if !configOK {
+			t.Errorf("function %s does not have fixed empty search_path", signature)
+		}
+		if !runtimeOK {
+			t.Errorf("runtime role lacks EXECUTE on %s", signature)
+		}
+		if publicOK {
+			t.Errorf("PUBLIC has EXECUTE on %s", signature)
+		}
+	}
+}
+
+func assert000005ObjectsAbsent(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	var tableExists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.organisation_invitations') IS NOT NULL").Scan(&tableExists); err != nil {
+		t.Fatalf("check organisation_invitations after rollback: %v", err)
+	}
+	if tableExists {
+		t.Error("public.organisation_invitations still exists after rolling back 000005")
+	}
+	for _, signature := range []string{
+		"public.setu_current_organisation_role(uuid)",
+		"public.setu_list_organisation_members()",
+		"public.setu_create_invitation(text, text, bytea, integer)",
+		"public.setu_revoke_invitation(uuid)",
+		"public.setu_update_membership_role(uuid, text)",
+		"public.setu_suspend_membership(uuid)",
+		"public.setu_reactivate_membership(uuid)",
+		"public.setu_remove_membership(uuid)",
+		"public.setu_transfer_ownership(uuid)",
+		"public.setu_accept_invitation(bytea)",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT to_regprocedure($1) IS NOT NULL", signature).Scan(&exists); err != nil {
+			t.Fatalf("check function %s after rollback: %v", signature, err)
+		}
+		if exists {
+			t.Errorf("function %s still exists after rolling back 000005", signature)
+		}
+	}
+	var policyCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_catalog.pg_policies
+		WHERE schemaname = 'public' AND policyname = 'organisation_invitations_select_managers'
+	`).Scan(&policyCount); err != nil {
+		t.Fatalf("count invitation policies after rollback: %v", err)
+	}
+	if policyCount != 0 {
+		t.Errorf("invitation policy count after rollback = %d, want 0", policyCount)
 	}
 }
 

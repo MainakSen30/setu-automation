@@ -1,0 +1,612 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - setu-backend
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: '1.26.1'
+
+jobs:
+  go-quality:
+    name: Go quality gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Verify module checksums
+        run: go mod verify
+
+      - name: Check gofmt formatting
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+              echo "These Go files are not formatted with gofmt:" >&2
+              echo "$unformatted" >&2
+              exit 1
+          fi
+
+      - name: Run unit tests (uncached)
+        run: go test -count=1 ./...
+
+      - name: Run race-enabled unit tests (uncached)
+        run: go test -race -count=1 ./...
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run go vet with integration tag
+        run: go vet -tags integration ./...
+
+      - name: Build API binary
+        run: go build -o "$RUNNER_TEMP/setu-api" ./cmd/api
+
+      - name: Build migration binary
+        run: go build -o "$RUNNER_TEMP/setu-migrate" ./cmd/migrate
+
+  integration:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PG_CONTAINER: setu-ci-integration-pg-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Start disposable PostgreSQL 18 with per-run credentials
+        run: |
+          set -euo pipefail
+          POSTGRES_USER="setu_ci_admin"
+          POSTGRES_DB="setu"
+          POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          SETU_MIGRATION_DB_PASSWORD="$(openssl rand -hex 24)"
+          SETU_RUNTIME_DB_PASSWORD="$(openssl rand -hex 24)"
+          export POSTGRES_USER POSTGRES_DB POSTGRES_PASSWORD
+          export SETU_MIGRATION_DB_PASSWORD SETU_RUNTIME_DB_PASSWORD
+
+          for secret in "$POSTGRES_PASSWORD" "$SETU_MIGRATION_DB_PASSWORD" "$SETU_RUNTIME_DB_PASSWORD"; do
+              echo "::add-mask::$secret"
+          done
+
+          docker run -d --name "$PG_CONTAINER" \
+              -p 127.0.0.1::5432 \
+              -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_PASSWORD \
+              --health-cmd 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+              --health-interval 2s --health-timeout 5s --health-retries 30 \
+              postgres:18-alpine >/dev/null
+
+          pg_port="$(docker port "$PG_CONTAINER" 5432/tcp | awk -F: 'NR == 1 { print $NF }')"
+          test -n "$pg_port"
+
+          migration_url="postgres://setu_migration:${SETU_MIGRATION_DB_PASSWORD}@127.0.0.1:${pg_port}/setu_test?sslmode=disable"
+          runtime_url="postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD}@127.0.0.1:${pg_port}/setu_test?sslmode=disable"
+          echo "::add-mask::$migration_url"
+          echo "::add-mask::$runtime_url"
+
+          {
+              echo "POSTGRES_USER=$POSTGRES_USER"
+              echo "POSTGRES_DB=$POSTGRES_DB"
+              echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+              echo "SETU_MIGRATION_DB_PASSWORD=$SETU_MIGRATION_DB_PASSWORD"
+              echo "SETU_RUNTIME_DB_PASSWORD=$SETU_RUNTIME_DB_PASSWORD"
+              echo "SETU_TEST_DATABASE_URL=$migration_url"
+              echo "SETU_TEST_RUNTIME_DATABASE_URL=$runtime_url"
+          } >> "$GITHUB_ENV"
+
+      - name: Wait for PostgreSQL health check
+        run: |
+          set -euo pipefail
+          status=""
+          for _ in $(seq 1 60); do
+              status="$(docker inspect --format '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null || true)"
+              if [ "$status" = "healthy" ]; then
+                  echo "PostgreSQL is healthy"
+                  exit 0
+              fi
+              if [ "$status" = "unhealthy" ]; then
+                  break
+              fi
+              sleep 2
+          done
+          docker logs "$PG_CONTAINER" >&2 || true
+          echo "PostgreSQL failed to become healthy (status: $status)" >&2
+          exit 1
+
+      - name: Provision roles and disposable _test database
+        run: |
+          set -euo pipefail
+          # Run twice to exercise idempotency before tests touch the database.
+          for _ in 1 2; do
+              docker exec -i \
+                  -e SETU_MIGRATION_DB_PASSWORD \
+                  -e SETU_RUNTIME_DB_PASSWORD \
+                  "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -q \
+                  -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+                  < scripts/bootstrap-local-db.sql
+          done
+          docker exec -i "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -q \
+              -U "$POSTGRES_USER" -d postgres < scripts/create-test-db.sql
+
+      - name: Verify role separation and test database ownership
+        run: |
+          set -euo pipefail
+          case "$SETU_TEST_DATABASE_URL" in
+              postgres://setu_migration:*) ;;
+              *) echo "migration test URL must use setu_migration" >&2; exit 1 ;;
+          esac
+          case "$SETU_TEST_RUNTIME_DATABASE_URL" in
+              postgres://setu_runtime:*) ;;
+              *) echo "runtime test URL must use setu_runtime" >&2; exit 1 ;;
+          esac
+          docker exec -i "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -q \
+              -U "$POSTGRES_USER" -d postgres <<'SQL'
+          DO $check$
+          BEGIN
+              IF EXISTS (
+                  SELECT 1 FROM pg_catalog.pg_roles
+                  WHERE rolname IN ('setu_migration', 'setu_runtime')
+                    AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls)
+              ) THEN
+                  RAISE EXCEPTION 'provisioned roles have forbidden attributes';
+              END IF;
+              IF pg_catalog.pg_has_role('setu_runtime', 'setu_migration', 'MEMBER') THEN
+                  RAISE EXCEPTION 'setu_runtime must not be a member of setu_migration';
+              END IF;
+              IF (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'setu_test') <> 'setu_migration' THEN
+                  RAISE EXCEPTION 'setu_test must be owned by setu_migration';
+              END IF;
+          END
+          $check$;
+          SQL
+
+      - name: Apply migrations explicitly with migration role
+        run: |
+          set -euo pipefail
+          SETU_MIGRATION_DATABASE_URL="$SETU_TEST_DATABASE_URL" go run ./cmd/migrate up
+          SETU_MIGRATION_DATABASE_URL="$SETU_TEST_DATABASE_URL" go run ./cmd/migrate version
+
+      - name: Run integration tests (uncached, no skips allowed)
+        run: |
+          set -euo pipefail
+          test -n "${SETU_TEST_DATABASE_URL:-}"
+          test -n "${SETU_TEST_RUNTIME_DATABASE_URL:-}"
+          go test -tags integration -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/integration-tests.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/integration-tests.log"; then
+              echo "An integration test skipped unexpectedly" >&2
+              exit 1
+          fi
+
+      - name: Run race-enabled database integration tests (no skips allowed)
+        run: |
+          set -euo pipefail
+          go test -race -tags integration -count=1 -v ./internal/platform/database 2>&1 | tee "$RUNNER_TEMP/integration-race-tests.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/integration-race-tests.log"; then
+              echo "An integration test skipped unexpectedly" >&2
+              exit 1
+          fi
+
+      - name: Verify legacy ownership upgrade on disposable fixture
+        run: ./scripts/verify-legacy-bootstrap.sh
+
+      - name: Clean up disposable PostgreSQL container
+        if: always()
+        run: docker rm -fv "$PG_CONTAINER" >/dev/null 2>&1 || true
+
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: setu-backend:ci
+      PG_CONTAINER: setu-ci-docker-pg-${{ github.run_id }}-${{ github.run_attempt }}
+      API_CONTAINER: setu-ci-docker-api-${{ github.run_id }}-${{ github.run_attempt }}
+      NETWORK: setu-ci-docker-net-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build existing Dockerfile
+        run: docker build -t "$IMAGE" .
+
+      - name: Verify non-root user, binaries and migration files
+        run: |
+          set -euo pipefail
+          configured_user="$(docker inspect --format '{{.Config.User}}' "$IMAGE")"
+          test "$configured_user" = "10001:10001"
+          uid="$(docker run --rm --entrypoint id "$IMAGE" -u)"
+          gid="$(docker run --rm --entrypoint id "$IMAGE" -g)"
+          test "$uid" = "10001"
+          test "$gid" = "10001"
+          docker run --rm --entrypoint sh "$IMAGE" -c '
+              test -x /usr/local/bin/setu-api &&
+              test -x /usr/local/bin/setu-migrate &&
+              test ! -e /src &&
+              ! command -v go &&
+              ! command -v gcc
+          '
+          (cd migrations && ls | sort) > "$RUNNER_TEMP/host-migrations.txt"
+          docker run --rm --entrypoint ls "$IMAGE" /app/migrations | sort > "$RUNNER_TEMP/image-migrations.txt"
+          test -s "$RUNNER_TEMP/image-migrations.txt"
+          diff -u "$RUNNER_TEMP/host-migrations.txt" "$RUNNER_TEMP/image-migrations.txt"
+          echo "Image user=$configured_user, binaries present, migration files match repository"
+
+      - name: Smoke-test API health with explicit migrations
+        run: |
+          set -euo pipefail
+          cleanup() {
+              docker rm -fv "$API_CONTAINER" "$PG_CONTAINER" >/dev/null 2>&1 || true
+              docker network rm "$NETWORK" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          docker network create "$NETWORK" >/dev/null
+
+          export POSTGRES_USER="setu_ci_admin" POSTGRES_DB="setu"
+          admin_pw="$(openssl rand -hex 24)"
+          mig_pw="$(openssl rand -hex 24)"
+          run_pw="$(openssl rand -hex 24)"
+          export POSTGRES_PASSWORD="$admin_pw"
+          export SETU_MIGRATION_DB_PASSWORD="$mig_pw" SETU_RUNTIME_DB_PASSWORD="$run_pw"
+          for secret in "$admin_pw" "$mig_pw" "$run_pw"; do
+              echo "::add-mask::$secret"
+          done
+
+          docker run -d --name "$PG_CONTAINER" --network "$NETWORK" --network-alias postgres \
+              -e POSTGRES_USER -e POSTGRES_DB -e POSTGRES_PASSWORD \
+              --health-cmd 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+              --health-interval 2s --health-timeout 5s --health-retries 30 \
+              postgres:18-alpine >/dev/null
+
+          status=""
+          for _ in $(seq 1 60); do
+              status="$(docker inspect --format '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null || true)"
+              [ "$status" = "healthy" ] && break
+              sleep 2
+          done
+          if [ "$status" != "healthy" ]; then
+              docker logs "$PG_CONTAINER" >&2 || true
+              echo "PostgreSQL failed to become healthy" >&2
+              exit 1
+          fi
+
+          docker exec -i -e SETU_MIGRATION_DB_PASSWORD -e SETU_RUNTIME_DB_PASSWORD \
+              "$PG_CONTAINER" psql -v ON_ERROR_STOP=1 -q \
+              -U "$POSTGRES_USER" -d "$POSTGRES_DB" < scripts/bootstrap-local-db.sql >/dev/null
+
+          export SETU_MIGRATION_DATABASE_URL="postgres://setu_migration:${mig_pw}@postgres:5432/setu?sslmode=disable"
+          docker run --rm --network "$NETWORK" -e SETU_MIGRATION_DATABASE_URL \
+              "$IMAGE" /usr/local/bin/setu-migrate up
+
+          export SETU_DATABASE_URL="postgres://setu_runtime:${run_pw}@postgres:5432/setu?sslmode=disable"
+          docker run -d --name "$API_CONTAINER" --network "$NETWORK" \
+              --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+              -p 127.0.0.1::8090 \
+              -e SETU_DATABASE_URL \
+              -e SETU_ENV=development \
+              -e SETU_AUTH_COOKIE_SECURE=false \
+              -e SETU_AUTH_DEV_EMAIL_DIR=/var/lib/setu/email \
+              "$IMAGE" >/dev/null
+
+          test "$(docker exec "$API_CONTAINER" id -u)" = "10001"
+          api_port="$(docker port "$API_CONTAINER" 8090/tcp | awk -F: 'NR == 1 { print $NF }')"
+          test -n "$api_port"
+
+          for _ in $(seq 1 60); do
+              running="$(docker inspect --format '{{.State.Running}}' "$API_CONTAINER" 2>/dev/null || true)"
+              if [ "$running" != "true" ]; then
+                  docker logs "$API_CONTAINER" >&2 || true
+                  echo "API container exited during smoke test" >&2
+                  exit 1
+              fi
+              body="$(curl -fsS "http://127.0.0.1:${api_port}/health" 2>/dev/null || true)"
+              if [ "$body" = '{"status":"ok"}' ]; then
+                  echo "API smoke test passed on 127.0.0.1:${api_port} ($body)"
+                  exit 0
+              fi
+              sleep 2
+          done
+          docker logs "$API_CONTAINER" >&2 || true
+          echo "API health endpoint did not return expected response" >&2
+          exit 1
+
+      - name: Scan runtime image with Trivy (report-only)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}
+          scan-type: image
+          format: table
+          output: trivy-image.txt
+          scanners: vuln
+          version: v0.70.0
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '0'
+          hide-progress: 'true'
+
+      - name: Add Trivy report to job summary
+        if: always()
+        run: |
+          if [ -f trivy-image.txt ]; then
+              cat trivy-image.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Clean up smoke-test containers and network
+        if: always()
+        run: |
+          docker rm -fv "$API_CONTAINER" "$PG_CONTAINER" >/dev/null 2>&1 || true
+          docker network rm "$NETWORK" >/dev/null 2>&1 || true
+
+  compose-make:
+    name: Compose and Makefile verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI_PROJECT: setu-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Create isolated environment file and project settings
+        run: |
+          set -euo pipefail
+          umask 077
+          ci_env="$RUNNER_TEMP/setu-ci-compose.env"
+          admin_pw="$(openssl rand -hex 24)"
+          mig_pw="$(openssl rand -hex 24)"
+          run_pw="$(openssl rand -hex 24)"
+          for secret in "$admin_pw" "$mig_pw" "$run_pw"; do
+              echo "::add-mask::$secret"
+          done
+
+          pick_port() {
+              python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'
+          }
+          pg_port="$(pick_port)"
+          api_port="$(pick_port)"
+          while [ "$api_port" = "$pg_port" ]; do
+              api_port="$(pick_port)"
+          done
+
+          vol_suffix="${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          cat > "$ci_env" <<ENV_EOF
+          POSTGRES_USER=setu_ci_admin
+          POSTGRES_PASSWORD=$admin_pw
+          POSTGRES_DB=setu
+          SETU_MIGRATION_DB_PASSWORD=$mig_pw
+          SETU_RUNTIME_DB_PASSWORD=$run_pw
+          SETU_POSTGRES_PORT=$pg_port
+          SETU_API_PORT=$api_port
+          SETU_POSTGRES_VOLUME=setu_ci_${vol_suffix}_postgres_data
+          SETU_DEV_EMAIL_VOLUME=setu_ci_${vol_suffix}_email_data
+          ENV_EOF
+          chmod 600 "$ci_env"
+
+          {
+              echo "COMPOSE_PROJECT=$CI_PROJECT"
+              echo "COMPOSE_ENV_FILE=$ci_env"
+          } >> "$GITHUB_ENV"
+
+      - name: Validate rendered Compose configuration and defaults
+        run: |
+          set -euo pipefail
+          # Render tools profile too so bootstrap and migrate are included.
+          docker compose -p "$COMPOSE_PROJECT" --env-file "$COMPOSE_ENV_FILE" \
+              --profile tools -f compose.yaml config --format json \
+              > "$RUNNER_TEMP/compose-isolated.json"
+          ./scripts/verify-compose-config.sh "$RUNNER_TEMP/compose-isolated.json"
+
+          # Render the default project/volume/port settings without isolated overrides.
+          minimal_env="$RUNNER_TEMP/setu-ci-minimal.env"
+          grep -E '^(POSTGRES_USER|POSTGRES_PASSWORD|POSTGRES_DB|SETU_MIGRATION_DB_PASSWORD|SETU_RUNTIME_DB_PASSWORD)=' \
+              "$COMPOSE_ENV_FILE" > "$minimal_env"
+          chmod 600 "$minimal_env"
+          docker compose --env-file "$minimal_env" --profile tools -f compose.yaml config --format json \
+              > "$RUNNER_TEMP/compose-default.json"
+          ./scripts/verify-compose-config.sh "$RUNNER_TEMP/compose-default.json"
+
+          jq -e '
+              .name == "setu"
+              and .volumes.postgres_data.name == "setu_postgres_data"
+              and .volumes.dev_email_data.name == "setu_dev_email_data"
+              and (.services.postgres.ports[0].published == "5432")
+              and (.services.api.ports[0].published == "8090")
+          ' "$RUNNER_TEMP/compose-default.json" >/dev/null
+
+          jq -e --arg project "$COMPOSE_PROJECT" '
+              .name == $project
+              and .volumes.postgres_data.name != "setu_postgres_data"
+              and .volumes.dev_email_data.name != "setu_dev_email_data"
+          ' "$RUNNER_TEMP/compose-isolated.json" >/dev/null
+          echo "Default Compose settings and isolated Compose overrides verified separately"
+
+      - name: Makefile build and database startup (isolated project)
+        run: |
+          set -euo pipefail
+          m() { make "$@" COMPOSE_PROJECT="$COMPOSE_PROJECT" COMPOSE_ENV_FILE="$COMPOSE_ENV_FILE"; }
+          m help
+          m build
+          m db-up
+          docker compose -p "$COMPOSE_PROJECT" --env-file "$COMPOSE_ENV_FILE" -f compose.yaml ps
+
+      - name: Makefile bootstrap (twice) and explicit migrations (isolated)
+        run: |
+          set -euo pipefail
+          m() { make "$@" COMPOSE_PROJECT="$COMPOSE_PROJECT" COMPOSE_ENV_FILE="$COMPOSE_ENV_FILE"; }
+          m bootstrap
+          m bootstrap
+          m migrate ARGS="up"
+          m migrate ARGS="version"
+
+      - name: Makefile API startup and health check (isolated)
+        run: |
+          set -euo pipefail
+          m() { make "$@" COMPOSE_PROJECT="$COMPOSE_PROJECT" COMPOSE_ENV_FILE="$COMPOSE_ENV_FILE"; }
+          m api-up
+          m ps
+          set -a
+          . "$COMPOSE_ENV_FILE"
+          set +a
+          for _ in $(seq 1 60); do
+              body="$(curl -fsS "http://127.0.0.1:${SETU_API_PORT}/health" 2>/dev/null || true)"
+              if [ "$body" = '{"status":"ok"}' ]; then
+                  echo "Makefile-started API passed health check: $body"
+                  exit 0
+              fi
+              sleep 2
+          done
+          docker compose -p "$COMPOSE_PROJECT" --env-file "$COMPOSE_ENV_FILE" -f compose.yaml logs --tail=100 api >&2 || true
+          echo "Makefile-started API failed health check" >&2
+          exit 1
+
+      - name: Makefile integration database and tests (isolated)
+        run: |
+          set -euo pipefail
+          m() { make "$@" COMPOSE_PROJECT="$COMPOSE_PROJECT" COMPOSE_ENV_FILE="$COMPOSE_ENV_FILE"; }
+          m test-db
+          m test-integration
+
+      - name: Makefile stop and down lifecycle (preserves isolated volumes)
+        run: |
+          set -euo pipefail
+          m() { make "$@" COMPOSE_PROJECT="$COMPOSE_PROJECT" COMPOSE_ENV_FILE="$COMPOSE_ENV_FILE"; }
+          m stop
+          remaining_running="$(docker ps --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --filter status=running --format '{{.Names}}')"
+          test -z "$remaining_running"
+          m down
+          remaining_containers="$(docker ps -a --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" --format '{{.Names}}')"
+          test -z "$remaining_containers"
+          echo "Makefile stop/down removed only containers in isolated project $COMPOSE_PROJECT"
+
+      - name: Clean up isolated project volumes and temporary environment
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -z "${COMPOSE_PROJECT:-}" ] || [ -z "${COMPOSE_ENV_FILE:-}" ] || [ ! -f "${COMPOSE_ENV_FILE:-}" ]; then
+              echo "No isolated project environment file to clean up"
+              exit 0
+          fi
+          case "$COMPOSE_PROJECT" in
+              setu-ci-*) ;;
+              *) echo "Refusing cleanup for non-CI Compose project" >&2; exit 1 ;;
+          esac
+          # Scoped ONLY to the unique per-run project and volume names created above.
+          docker compose -p "$COMPOSE_PROJECT" --env-file "$COMPOSE_ENV_FILE" \
+              -f compose.yaml down -v --remove-orphans >/dev/null 2>&1 || true
+          set -a
+          . "$COMPOSE_ENV_FILE"
+          set +a
+          for volume in "${SETU_POSTGRES_VOLUME:-}" "${SETU_DEV_EMAIL_VOLUME:-}"; do
+              case "$volume" in
+                  setu_ci_*) docker volume rm "$volume" >/dev/null 2>&1 || true ;;
+                  "") ;;
+                  *) echo "Refusing to remove unexpected volume name" >&2; exit 1 ;;
+              esac
+          done
+          rm -f "$COMPOSE_ENV_FILE"
+
+  govulncheck:
+    name: Go vulnerability check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Install govulncheck (pinned)
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Run govulncheck (documented report-only findings policy)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/govulncheck.txt"
+          set +e
+          govulncheck ./... > "$log" 2>&1
+          rc=$?
+          set -e
+          cat "$log"
+
+          case "$rc" in
+              0)
+                  echo "govulncheck found no known vulnerabilities in reachable symbols." >> "$GITHUB_STEP_SUMMARY"
+                  ;;
+              3)
+                  echo "::warning::govulncheck reported vulnerabilities; see job summary. Triage policy is documented in docs/LOCAL_DEVELOPMENT.md."
+                  {
+                      echo "## govulncheck findings (report-only)"
+                      echo
+                      echo '```text'
+                      grep -E '^(Vulnerability #|    Found in:|    Fixed in:|  More info:)' "$log" || true
+                      echo '```'
+                  } >> "$GITHUB_STEP_SUMMARY"
+                  ;;
+              *)
+                  echo "govulncheck failed to execute (exit code $rc)" >&2
+                  exit "$rc"
+                  ;;
+          esac
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Review pull request dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          license-check: 'false'
+          show-openssf-scorecard: 'false'

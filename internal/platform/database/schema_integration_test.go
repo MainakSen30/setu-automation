@@ -43,7 +43,7 @@ func migratedTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 		closeMigrator(t, m)
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 	closeMigrator(t, m)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -55,6 +55,24 @@ func migratedTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 	}
 	t.Cleanup(pool.Close)
 	return pool, ctx
+}
+
+// migratedTestRuntimePool prepares a freshly migrated schema with the
+// migration role and returns both the migration/admin pool and a pool using
+// the restricted runtime role. Runtime tests seed data through the admin pool
+// and exercise policies and application code through the runtime pool.
+func migratedTestRuntimePool(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool, context.Context) {
+	t.Helper()
+
+	runtimeURL := testRuntimeDatabaseURL(t)
+	admin, ctx := migratedTestPool(t)
+
+	runtimePool, err := New(ctx, testConfig(runtimeURL))
+	if err != nil {
+		t.Fatalf("New(runtime) error = %v", err)
+	}
+	t.Cleanup(runtimePool.Close)
+	return admin, runtimePool, ctx
 }
 
 func requirePgError(t *testing.T, err error, code, constraint string) *pgconn.PgError {
@@ -165,7 +183,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -177,11 +195,23 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
+	assert000004Schema(t, ctx, pool)
+
+	// Rolling back 000004 must leave 000002/000003 intact and remove only the
+	// tenant isolation objects.
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 3, false)
+	assert000004ObjectsAbsent(t, ctx, pool)
+	assertRestoredOwnerTriggerFunction(t, ctx, pool)
+	assert000002Schema(t, ctx, pool)
+	assert000003Schema(t, ctx, pool)
 
 	// Rolling back 000003 must leave 000002 intact and remove only the
 	// authentication objects.
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("Steps(-1) error = %v", err)
+		t.Fatalf("second Steps(-1) error = %v", err)
 	}
 	assertMigrationVersion(t, m, 2, false)
 	assert000003ObjectsAbsent(t, ctx, pool)
@@ -190,7 +220,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	// Rolling back 000002 must leave the baseline version in place and remove
 	// only the objects introduced by 000002.
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("second Steps(-1) error = %v", err)
+		t.Fatalf("third Steps(-1) error = %v", err)
 	}
 	assertMigrationVersion(t, m, 1, false)
 	assert000002ObjectsAbsent(t, ctx, pool)
@@ -204,31 +234,34 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 		t.Errorf("schema_migrations = (%d, %v), want (1, false)", version, dirty)
 	}
 
-	// Reapplying 000002 and 000003 on top of the baseline must succeed and
-	// restore all schema objects.
+	// Reapplying 000002, 000003 and 000004 on top of the baseline must succeed
+	// and restore all schema objects.
 	if err := m.Up(); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
+	assert000004Schema(t, ctx, pool)
 
 	// Full rollback to no version and reapply from scratch also succeeds.
-	if err := m.Steps(-3); err != nil {
-		t.Fatalf("Steps(-3) error = %v", err)
+	if err := m.Steps(-4); err != nil {
+		t.Fatalf("Steps(-4) error = %v", err)
 	}
 	if v, dirty, err := m.Version(); !errors.Is(err, migrate.ErrNilVersion) {
 		t.Errorf("Version() after full down = (%d, %v, %v), want migrate.ErrNilVersion", v, dirty, err)
 	}
 	assert000002ObjectsAbsent(t, ctx, pool)
 	assert000003ObjectsAbsent(t, ctx, pool)
+	assert000004ObjectsAbsent(t, ctx, pool)
 
 	if err := m.Up(); err != nil {
 		t.Fatalf("third Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
+	assert000004Schema(t, ctx, pool)
 }
 
 func TestMigration000003SchemaIntegration(t *testing.T) {
@@ -250,7 +283,7 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -260,9 +293,18 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	}
 	defer pool.Close()
 	assert000003Schema(t, ctx, pool)
+	assert000004Schema(t, ctx, pool)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 3, false)
+	assert000004ObjectsAbsent(t, ctx, pool)
+	assertRestoredOwnerTriggerFunction(t, ctx, pool)
+	assert000003Schema(t, ctx, pool)
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("second Steps(-1) error = %v", err)
 	}
 	assertMigrationVersion(t, m, 2, false)
 	assert000003ObjectsAbsent(t, ctx, pool)
@@ -277,8 +319,9 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("reapply Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 	assert000003Schema(t, ctx, pool)
+	assert000004Schema(t, ctx, pool)
 }
 
 func assert000002Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
@@ -1503,5 +1546,279 @@ func TestTenantCompositeForeignKeyIntegration(t *testing.T) {
 
 	if _, err := pool.Exec(ctx, "DROP TABLE setu_tenant_probe"); err != nil {
 		t.Fatalf("drop tenant probe table: %v", err)
+	}
+}
+
+func assert000004Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	rows, err := pool.Query(ctx, `
+		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public'
+		  AND c.relname IN (
+		      'organisations', 'organisation_memberships',
+		      'users', 'user_sessions', 'email_verification_tokens'
+		  )
+	`)
+	if err != nil {
+		t.Fatalf("query RLS flags: %v", err)
+	}
+	type rlsFlag struct{ enabled, forced bool }
+	flags := map[string]rlsFlag{}
+	for rows.Next() {
+		var name string
+		var enabled, forced bool
+		if err := rows.Scan(&name, &enabled, &forced); err != nil {
+			rows.Close()
+			t.Fatalf("scan RLS flag: %v", err)
+		}
+		flags[name] = rlsFlag{enabled: enabled, forced: forced}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate RLS flags: %v", err)
+	}
+	rows.Close()
+	for _, table := range []string{"organisations", "organisation_memberships"} {
+		flag, ok := flags[table]
+		if !ok {
+			t.Errorf("table public.%s is missing", table)
+			continue
+		}
+		if !flag.enabled {
+			t.Errorf("RLS is not enabled on public.%s", table)
+		}
+		if flag.forced {
+			t.Errorf("RLS is FORCEd on public.%s; owner/SECURITY DEFINER design expects non-forced RLS", table)
+		}
+	}
+	for _, table := range []string{"users", "user_sessions", "email_verification_tokens"} {
+		flag, ok := flags[table]
+		if !ok {
+			t.Errorf("table public.%s is missing", table)
+			continue
+		}
+		if flag.enabled || flag.forced {
+			t.Errorf("global auth table public.%s unexpectedly has RLS enabled", table)
+		}
+	}
+
+	rows, err = pool.Query(ctx, `
+		SELECT tablename, policyname, cmd, roles::text
+		FROM pg_catalog.pg_policies
+		WHERE schemaname = 'public'
+		ORDER BY tablename, policyname
+	`)
+	if err != nil {
+		t.Fatalf("query policies: %v", err)
+	}
+	type policyInfo struct{ table, cmd, roles string }
+	policies := map[string]policyInfo{}
+	for rows.Next() {
+		var table, name, cmd, roles string
+		if err := rows.Scan(&table, &name, &cmd, &roles); err != nil {
+			rows.Close()
+			t.Fatalf("scan policy: %v", err)
+		}
+		policies[name] = policyInfo{table: table, cmd: cmd, roles: roles}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate policies: %v", err)
+	}
+	rows.Close()
+
+	wantPolicies := map[string]string{
+		"organisations_select_tenant":                "organisations",
+		"organisation_memberships_select_own_active": "organisation_memberships",
+	}
+	if len(policies) != len(wantPolicies) {
+		t.Errorf("policies count = %d, want %d (%v)", len(policies), len(wantPolicies), policies)
+	}
+	for name, table := range wantPolicies {
+		info, ok := policies[name]
+		if !ok {
+			t.Errorf("policy %s is missing", name)
+			continue
+		}
+		if info.table != table || info.cmd != "SELECT" || !strings.Contains(info.roles, "setu_runtime") {
+			t.Errorf("policy %s = %+v, want SELECT for setu_runtime on %s", name, info, table)
+		}
+	}
+
+	rows, err = pool.Query(ctx, `
+		SELECT p.proname || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')',
+		       p.prosecdef,
+		       COALESCE(p.proconfig::text, ''),
+		       pg_catalog.has_function_privilege('setu_runtime', p.oid, 'EXECUTE'),
+		       EXISTS (
+		           SELECT 1
+		           FROM pg_catalog.aclexplode(
+		               COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+		           ) AS a
+		           WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+		       )
+		FROM pg_catalog.pg_proc p
+		JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'public'
+		  AND p.proname LIKE 'setu_%'
+		ORDER BY 1
+	`)
+	if err != nil {
+		t.Fatalf("query functions: %v", err)
+	}
+	type functionInfo struct {
+		securityDefiner bool
+		config          string
+		runtimeExec     bool
+		publicExec      bool
+	}
+	functions := map[string]functionInfo{}
+	for rows.Next() {
+		var name, config string
+		var definer, runtimeExec, publicExec bool
+		if err := rows.Scan(&name, &definer, &config, &runtimeExec, &publicExec); err != nil {
+			rows.Close()
+			t.Fatalf("scan function: %v", err)
+		}
+		functions[name] = functionInfo{definer, config, runtimeExec, publicExec}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate functions: %v", err)
+	}
+	rows.Close()
+
+	wantFunctions := map[string]bool{
+		"setu_assert_organisation_has_active_owner()":        true,
+		"setu_create_organisation(p_name text, p_slug text)": true,
+		"setu_current_organisation_id()":                     false,
+		"setu_current_user_id()":                             false,
+		"setu_has_active_membership(p_organisation_id uuid)": true,
+	}
+	for name, wantDefiner := range wantFunctions {
+		info, ok := functions[name]
+		if !ok {
+			t.Errorf("function %s is missing", name)
+			continue
+		}
+		if info.securityDefiner != wantDefiner {
+			t.Errorf("function %s SECURITY DEFINER = %v, want %v", name, info.securityDefiner, wantDefiner)
+		}
+		if !strings.Contains(info.config, `search_path=\"\"`) {
+			t.Errorf("function %s config = %q, want fixed empty search_path", name, info.config)
+		}
+		if !info.runtimeExec {
+			t.Errorf("runtime role lacks EXECUTE on %s", name)
+		}
+		if info.publicExec {
+			t.Errorf("PUBLIC unexpectedly has EXECUTE on %s", name)
+		}
+	}
+}
+
+func assertRestoredOwnerTriggerFunction(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	var definer bool
+	var config *string
+	if err := pool.QueryRow(ctx, `
+		SELECT p.prosecdef, p.proconfig::text
+		FROM pg_catalog.pg_proc p
+		WHERE p.oid = to_regprocedure('public.setu_assert_organisation_has_active_owner()')
+	`).Scan(&definer, &config); err != nil {
+		t.Fatalf("read restored trigger function: %v", err)
+	}
+	if definer || config != nil {
+		t.Errorf("restored trigger function = SECURITY DEFINER %v config %v, want invoker with default search_path", definer, config)
+	}
+}
+
+func assert000004ObjectsAbsent(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	rows, err := pool.Query(ctx, `
+		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public'
+		  AND c.relname IN ('organisations', 'organisation_memberships')
+	`)
+	if err != nil {
+		t.Fatalf("query RLS flags after rollback: %v", err)
+	}
+	for rows.Next() {
+		var name string
+		var enabled, forced bool
+		if err := rows.Scan(&name, &enabled, &forced); err != nil {
+			rows.Close()
+			t.Fatalf("scan RLS flag after rollback: %v", err)
+		}
+		if enabled || forced {
+			t.Errorf("RLS remains enabled on public.%s after rolling back 000004", name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate RLS flags after rollback: %v", err)
+	}
+	rows.Close()
+
+	var policyCount int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM pg_catalog.pg_policies WHERE schemaname = 'public'").Scan(&policyCount); err != nil {
+		t.Fatalf("count policies after rollback: %v", err)
+	}
+	if policyCount != 0 {
+		t.Errorf("policies after rollback = %d, want 0", policyCount)
+	}
+
+	for _, signature := range []string{
+		"public.setu_create_organisation(text, text)",
+		"public.setu_has_active_membership(uuid)",
+		"public.setu_current_organisation_id()",
+		"public.setu_current_user_id()",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT to_regprocedure($1) IS NOT NULL", signature).Scan(&exists); err != nil {
+			t.Fatalf("check function %s after rollback: %v", signature, err)
+		}
+		if exists {
+			t.Errorf("function %s still exists after rolling back 000004", signature)
+		}
+	}
+
+	var triggerExists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regprocedure('public.setu_assert_organisation_has_active_owner()') IS NOT NULL").Scan(&triggerExists); err != nil {
+		t.Fatalf("check trigger function after rollback: %v", err)
+	}
+	if triggerExists {
+		var triggerDefiner bool
+		var triggerConfig *string
+		if err := pool.QueryRow(ctx, `
+			SELECT p.prosecdef, p.proconfig::text
+			FROM pg_catalog.pg_proc p
+			WHERE p.oid = to_regprocedure('public.setu_assert_organisation_has_active_owner()')
+		`).Scan(&triggerDefiner, &triggerConfig); err != nil {
+			t.Fatalf("read remaining trigger function: %v", err)
+		}
+		if triggerDefiner || triggerConfig != nil {
+			t.Errorf("remaining trigger function = SECURITY DEFINER %v config %v, want invoker with default search_path", triggerDefiner, triggerConfig)
+		}
+	}
+
+	var tableExists bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.organisations') IS NOT NULL").Scan(&tableExists); err != nil {
+		t.Fatalf("check organisations table after rollback: %v", err)
+	}
+	if tableExists {
+		var canSelect bool
+		if err := pool.QueryRow(ctx, "SELECT pg_catalog.has_table_privilege('setu_runtime', 'public.organisations', 'SELECT')").Scan(&canSelect); err != nil {
+			t.Fatalf("check runtime privilege after rollback: %v", err)
+		}
+		if canSelect {
+			t.Error("runtime role still has SELECT on organisations after rolling back 000004")
+		}
 	}
 }

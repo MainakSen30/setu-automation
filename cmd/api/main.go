@@ -59,7 +59,19 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("configure authentication: %w", err)
 	}
-	organisationService, err := organisation.NewService(pool)
+	invitationTTL, err := organisation.LoadInvitationTTL()
+	if err != nil {
+		return fmt.Errorf("load invitation config: %w", err)
+	}
+	invitationSender, err := organisation.NewInvitationSender(authCfg.DevEmailDir)
+	if err != nil {
+		return fmt.Errorf("configure invitation delivery: %w", err)
+	}
+	organisationService, err := organisation.NewService(
+		pool,
+		organisation.WithInvitationTTL(invitationTTL),
+		organisation.WithInvitationSender(invitationSender),
+	)
 	if err != nil {
 		return fmt.Errorf("configure organisations: %w", err)
 	}

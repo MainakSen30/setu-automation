@@ -292,12 +292,16 @@ This replaces the need to experiment on a developer's existing `setu_postgres_da
 
 ## Continuous integration (GitHub Actions)
 
-The CI workflow is `.github/workflows/ci.yml` and runs on GitHub-hosted `ubuntu-latest` runners (Docker preinstalled; does not use Colima). The remote repository is `MainakSen30/setu-automation` (public), whose default/primary branch is **`setu-backend`** (verified via `gh api repos/MainakSen30/setu-automation`).
+The CI workflow is `.github/workflows/ci.yml` and runs on GitHub-hosted `ubuntu-latest` runners (Docker preinstalled; does not use Colima). The remote repository is `MainakSen30/setu-automation` (public).
+
+**Branch model:**
+- **`setu-backend` — working branch.** Day-to-day commits and pushes go here. Pushes to `setu-backend` do **not** trigger CI automatically; run local gates (`go test`, isolated `make` targets, etc.) and/or a manual `workflow_dispatch` run (`gh workflow run ci.yml --ref setu-backend`) before merging when you want early feedback.
+- **`main` — main/integration branch and GitHub default branch.** Receives merges/pull requests from `setu-backend`. **All CI runs on `main`** (pushes to `main` and pull requests targeting `main`), and any future CD / image publishing / deployment workflow must be scoped to `main` as well. No CD/deployment exists yet.
 
 ### Triggers, concurrency and token hygiene
 
-- **Triggers:** `pull_request` (any target branch), `push` to `branches: [setu-backend]`, and `workflow_dispatch`. `dependency-review` additionally has `if: github.event_name == 'pull_request'` so it runs only on PRs (its API compares PR base/head dependency snapshots).
-- **Concurrency:** group `ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` — superseded PR runs cancel to save runner time, while direct pushes to `setu-backend` are **never cancelled** mid-flight.
+- **Triggers:** `pull_request` targeting `branches: [main]`, `push` to `branches: [main]`, and `workflow_dispatch` (manual, can be run against `main` or `setu-backend`). `dependency-review` additionally has `if: github.event_name == 'pull_request'` so it runs only on PRs (its API compares PR base/head dependency snapshots).
+- **Concurrency:** group `ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` — superseded PR runs cancel to save runner time, while direct pushes to `main` are **never cancelled** mid-flight.
 - **Timeouts:** every job sets `timeout-minutes` between `10` and `20`.
 - **Permissions:** workflow-level `permissions: contents: read`; no job elevates write permissions. `dependency-review` writes no PR comments (`comment-summary-in-pr` defaults to `never`), so it also needs only `contents: read` and inherits the workflow permission block.
 - **Checkout and pinning:** every `actions/checkout` uses `persist-credentials: false`. All actions are pinned to full 40-character commit SHAs reviewed against their release tags (`actions/checkout` `3d3c42e5aac5ba805825da76410c181273ba90b1` = v7.0.1; `actions/setup-go` `d8cbb8045d7f43706b9177cceb36c1f91a6644d5` = v7.1.0; `aquasecurity/trivy-action` `ed142fd0673e97e23eac54620cfb913e5ce36c25` = v0.36.0, with scanner binary pinned via `version: v0.70.0`; `actions/dependency-review-action` `bbc44d14a204704ccc493733616cd1e93a0321ec` = v5.0.1). `govulncheck` is installed pinned at `golang.org/x/vuln/cmd/govulncheck@v1.11.0`. The repository setting `sha_pinning_required` is **enabled** (verified via API), and `allowed_actions` remains `all`.
@@ -346,7 +350,7 @@ Automated vulnerability scanning is **risk reduction, never a guarantee of secur
 - Dependency Graph: **enabled** (P1.3 enabled Dependabot vulnerability alerts via `PUT /repos/MainakSen30/setu-automation/vulnerability-alerts`, which enables the Dependency Graph; verified the authenticated SPDX SBOM endpoint returns all `go.mod` packages). `dependency-review` requires this graph on PRs.
 - Dependabot vulnerability alerts: **enabled** (`0` open alerts at time of check). Dependabot **automated security-update PRs remain disabled** (`enabled: false`, pre-existing state preserved — enable `automated-security-fixes` separately if maintainers want automatic fix PRs).
 - Actions settings: `enabled: true`, `sha_pinning_required: true` (enforced by P1.3), `allowed_actions: all` (unchanged).
-- Branch protection on `setu-backend`: **not configured / not enabled** (verified `Branch not protected`).
+- Branch protection on `main` and `setu-backend`: **not configured / not enabled** (verified via GitHub API).
 
 **Tool policies:**
 
@@ -366,14 +370,14 @@ Why `license-check: 'false'` is set explicitly: dependency-review's default is `
 
 **Triage rules for contributors and maintainers:**
 1. On every PR/push where `govulncheck` warns or Trivy summary lists findings, compare against the baseline above. **Any new third-party Go module advisory** (anything outside `*.go` stdlib packages / `Found in:` lines not ending in `@go1.26.1` or Go stdlib paths) must be triaged before merging: upgrade the affected module in `go.mod` to the `Fixed in:` version and re-run tests. Never dismiss an advisory by raising `fail-on-severity`, adding broad `ignore` lists or `exit-code` suppressions without a written justification and review date.
-2. **Toolchain remediation (recommended next security checkpoint):** open a dedicated reviewed change bumping Go patch together in all three places: `go.mod` (`go 1.26.12` or current latest `1.26.x` patch), `Dockerfile` (`golang:1.26.12-alpine` or matching patch tag) and `.github/workflows/ci.yml` (`GO_VERSION`), verifying `docker build` and all tests. Once `govulncheck` returns `0` on `main`/`setu-backend`, update the `govulncheck` job to treat exit `3` as failure (`exit "$rc"`) and remove the temporary report-only branch; once Alpine base packages are patched (`apk upgrade` in runtime stage or refreshed base tag), change Trivy `exit-code` to `'1'`.
+2. **Toolchain remediation (recommended next security checkpoint):** open a dedicated reviewed change bumping Go patch together in all three places: `go.mod` (`go 1.26.12` or current latest `1.26.x` patch), `Dockerfile` (`golang:1.26.12-alpine` or matching patch tag) and `.github/workflows/ci.yml` (`GO_VERSION`), verifying `docker build` and all tests. Once `govulncheck` returns `0` on `main`, update the `govulncheck` job to treat exit `3` as failure (`exit "$rc"`) and remove the temporary report-only branch; once Alpine base packages are patched (`apk upgrade` in runtime stage or refreshed base tag), change Trivy `exit-code` to `'1'`.
 3. Dependabot alerts (enabled) remain the always-on monitor between PRs; review alerts in GitHub's Security tab. Consider enabling Dependabot security-update PRs (`PUT .../automated-security-fixes`) and configuring `github/codeql-action` in a future hardening phase if desired (CodeQL was not added in P1.3 because it was not requested and Go code scanning requires an explicit CI analysis workflow).
 
 ### Branch protection (recommended, not enabled)
 
-Branch protection / rulesets were **not** modified in P1.3 and are currently **not enabled** on `setu-backend` (GitHub API reports `Branch not protected`). Because CI runs directly on `setu-backend` pushes and PRs, GitHub will not require checks to pass before merge until an admin configures protection in **Settings → Branches** or **Settings → Rules → Rulesets**.
+Branch protection / rulesets are currently **not enabled** on `main` or `setu-backend` (GitHub API reports `Branch not protected`). Because CI runs on `main` pushes and PRs targeting `main`, GitHub will not require checks to pass before merging into `main` until an admin configures protection in **Settings → Branches** or **Settings → Rules → Rulesets**. Leave `setu-backend` unprotected (or protect only against force pushes/deletion) so it stays a flexible working branch.
 
-Recommended ruleset for branch `setu-backend` once the first remote CI run has registered check names:
+Recommended ruleset for branch **`main`** (all check names have already run on GitHub):
 - Require a pull request before merging (at least 1 approving review once collaborators join; allow self-review only while solo if desired).
 - **Require status checks to pass** (and optionally "Require branches to be up to date before merging"), adding these exact check names (from `jobs.<id>.name`):
   - `Go quality gates`
@@ -381,7 +385,7 @@ Recommended ruleset for branch `setu-backend` once the first remote CI run has r
   - `Docker build and smoke test`
   - `Compose and Makefile verification`
   - `Go vulnerability check` *(safe to mark required even while report-only: it fails on scanner errors and passes with a warning on baseline advisories)*
-  - `Dependency review` *(PR-only check: on PRs targeting `setu-backend` it runs normally. Caveat: for the same commit SHA pushed directly to `setu-backend`, `dependency-review` is skipped on the push event. GitHub treats skipped required checks as non-blocking for merge, but verify mergeability on the first real PR after enabling it.)*
+  - `Dependency review` *(PR-only check: runs on every PR targeting `main`, such as `setu-backend` → `main`. On direct pushes to `main` it is skipped by design.)*
 - Block force pushes and branch deletion; optionally require conversation resolution.
 
 ### Reproducing CI locally

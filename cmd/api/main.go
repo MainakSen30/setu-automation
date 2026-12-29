@@ -47,6 +47,9 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("connect database: %s", dbCfg.Redact(err.Error()))
 	}
 	defer pool.Close()
+	if err := database.VerifyRuntimeRole(ctx, pool); err != nil {
+		return fmt.Errorf("verify runtime database role: %w", err)
+	}
 
 	sender, err := auth.NewEmailSender(authCfg)
 	if err != nil {

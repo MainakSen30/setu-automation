@@ -17,6 +17,16 @@ type OrganisationService interface {
 	Create(ctx context.Context, userID string, input organisation.CreateInput) (organisation.CreateResult, error)
 	ListForUser(ctx context.Context, userID string) ([]organisation.Listing, error)
 	ResolveContext(ctx context.Context, userID, rawOrganisationID string) (organisation.Context, error)
+	ListMembers(ctx context.Context, orgCtx organisation.Context) ([]organisation.Member, error)
+	UpdateMemberRole(ctx context.Context, orgCtx organisation.Context, membershipID, role string) (organisation.Member, error)
+	SuspendMember(ctx context.Context, orgCtx organisation.Context, membershipID string) (organisation.Member, error)
+	ReactivateMember(ctx context.Context, orgCtx organisation.Context, membershipID string) (organisation.Member, error)
+	RemoveMember(ctx context.Context, orgCtx organisation.Context, membershipID string) error
+	TransferOwnership(ctx context.Context, orgCtx organisation.Context, membershipID string) (organisation.OwnershipTransferResult, error)
+	CreateInvitation(ctx context.Context, orgCtx organisation.Context, input organisation.CreateInvitationInput) (organisation.Invitation, error)
+	ListInvitations(ctx context.Context, orgCtx organisation.Context) ([]organisation.Invitation, error)
+	RevokeInvitation(ctx context.Context, orgCtx organisation.Context, invitationID string) error
+	AcceptInvitation(ctx context.Context, userID, token string) (organisation.AcceptInvitationResult, error)
 }
 
 type createOrganisationRequest struct {

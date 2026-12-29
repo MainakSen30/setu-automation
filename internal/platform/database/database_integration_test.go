@@ -95,6 +95,7 @@ func resetTestSchema(rawURL string) error {
 			setu_tenant_probe,
 			email_verification_tokens,
 			user_sessions,
+			organisation_invitations,
 			organisation_memberships,
 			organisations,
 			users,
@@ -103,6 +104,16 @@ func resetTestSchema(rawURL string) error {
 		return err
 	}
 	_, err = pool.Exec(ctx, `
+		DROP FUNCTION IF EXISTS public.setu_accept_invitation(bytea);
+		DROP FUNCTION IF EXISTS public.setu_transfer_ownership(uuid);
+		DROP FUNCTION IF EXISTS public.setu_remove_membership(uuid);
+		DROP FUNCTION IF EXISTS public.setu_reactivate_membership(uuid);
+		DROP FUNCTION IF EXISTS public.setu_suspend_membership(uuid);
+		DROP FUNCTION IF EXISTS public.setu_update_membership_role(uuid, text);
+		DROP FUNCTION IF EXISTS public.setu_revoke_invitation(uuid);
+		DROP FUNCTION IF EXISTS public.setu_create_invitation(text, text, bytea, integer);
+		DROP FUNCTION IF EXISTS public.setu_list_organisation_members();
+		DROP FUNCTION IF EXISTS public.setu_current_organisation_role(uuid);
 		DROP FUNCTION IF EXISTS public.setu_create_organisation(text, text);
 		DROP FUNCTION IF EXISTS public.setu_has_active_membership(uuid);
 		DROP FUNCTION IF EXISTS public.setu_current_organisation_id();
@@ -213,29 +224,34 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 4, false)
+	assertMigrationVersion(t, m, 5, false)
 
 	if err := m.Up(); !errors.Is(err, migrate.ErrNoChange) {
 		t.Errorf("second Up() error = %v, want migrate.ErrNoChange", err)
 	}
 
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("Steps(-1) error = %v", err)
+		t.Fatalf("Steps(-1) to 000004 error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("second Steps(-1) error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
+	assertMigrationVersion(t, m, 3, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("third Steps(-1) error = %v", err)
 	}
-	assertMigrationVersion(t, m, 1, false)
+	assertMigrationVersion(t, m, 2, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("fourth Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 1, false)
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("fifth Steps(-1) error = %v", err)
 	}
 	v, dirty, err := m.Version()
 	if !errors.Is(err, migrate.ErrNilVersion) {

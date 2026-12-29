@@ -36,6 +36,37 @@ func testDatabaseURL(t *testing.T) string {
 	return raw
 }
 
+// testRuntimeDatabaseURL returns SETU_TEST_RUNTIME_DATABASE_URL after checking
+// that it also targets a database whose name ends in "_test" and matches the
+// migration test database when SETU_TEST_DATABASE_URL is set.
+func testRuntimeDatabaseURL(t *testing.T) string {
+	t.Helper()
+
+	raw := os.Getenv("SETU_TEST_RUNTIME_DATABASE_URL")
+	if raw == "" {
+		t.Skip("SETU_TEST_RUNTIME_DATABASE_URL is not set; skipping runtime role integration test")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal("SETU_TEST_RUNTIME_DATABASE_URL is not a valid URL")
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if !strings.HasSuffix(dbName, "_test") {
+		t.Fatalf("SETU_TEST_RUNTIME_DATABASE_URL must target a database whose name ends in _test, got %q", dbName)
+	}
+	if adminRaw := os.Getenv("SETU_TEST_DATABASE_URL"); adminRaw != "" {
+		adminURL, err := url.Parse(adminRaw)
+		if err != nil {
+			t.Fatal("SETU_TEST_DATABASE_URL is not a valid URL")
+		}
+		adminDBName := strings.TrimPrefix(adminURL.Path, "/")
+		if adminDBName != dbName {
+			t.Fatalf("SETU_TEST_RUNTIME_DATABASE_URL targets %q but SETU_TEST_DATABASE_URL targets %q; they must be the same database", dbName, adminDBName)
+		}
+	}
+	return raw
+}
+
 func testConfig(rawURL string) Config {
 	return Config{
 		URL:             rawURL,
@@ -71,7 +102,13 @@ func resetTestSchema(rawURL string) error {
 	`); err != nil {
 		return err
 	}
-	_, err = pool.Exec(ctx, "DROP FUNCTION IF EXISTS setu_assert_organisation_has_active_owner()")
+	_, err = pool.Exec(ctx, `
+		DROP FUNCTION IF EXISTS public.setu_create_organisation(text, text);
+		DROP FUNCTION IF EXISTS public.setu_has_active_membership(uuid);
+		DROP FUNCTION IF EXISTS public.setu_current_organisation_id();
+		DROP FUNCTION IF EXISTS public.setu_current_user_id();
+		DROP FUNCTION IF EXISTS public.setu_assert_organisation_has_active_owner();
+	`)
 	return err
 }
 
@@ -176,7 +213,7 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 3, false)
+	assertMigrationVersion(t, m, 4, false)
 
 	if err := m.Up(); !errors.Is(err, migrate.ErrNoChange) {
 		t.Errorf("second Up() error = %v, want migrate.ErrNoChange", err)
@@ -185,15 +222,20 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("Steps(-1) error = %v", err)
 	}
-	assertMigrationVersion(t, m, 2, false)
+	assertMigrationVersion(t, m, 3, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("second Steps(-1) error = %v", err)
 	}
-	assertMigrationVersion(t, m, 1, false)
+	assertMigrationVersion(t, m, 2, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("third Steps(-1) error = %v", err)
+	}
+	assertMigrationVersion(t, m, 1, false)
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("fourth Steps(-1) error = %v", err)
 	}
 	v, dirty, err := m.Version()
 	if !errors.Is(err, migrate.ErrNilVersion) {

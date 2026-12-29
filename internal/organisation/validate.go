@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	maxNameLength = 200
-	minSlugLength = 3
-	maxSlugLength = 63
+	maxNameLength  = 200
+	minSlugLength  = 3
+	maxSlugLength  = 63
+	maxEmailLength = 254
 )
 
 func normaliseName(raw string) (string, error) {
@@ -68,4 +69,76 @@ func canonicaliseSlug(raw string) (string, error) {
 		return "", validationError("organisation slug must be between 3 and 63 characters")
 	}
 	return slug, nil
+}
+
+// normaliseInvitationEmail validates an invitation email and returns the
+// lowercase canonical value stored by organisation_invitations. It matches the
+// basic shape of the users email constraint without provider-specific rules.
+func normaliseInvitationEmail(raw string) (string, error) {
+	email := strings.TrimSpace(raw)
+	if email == "" {
+		return "", validationError("email is required")
+	}
+	if !utf8.ValidString(email) || strings.ContainsRune(email, 0) {
+		return "", validationError("email is invalid")
+	}
+	if utf8.RuneCountInString(email) > maxEmailLength {
+		return "", validationError("email is too long")
+	}
+	if strings.Count(email, "@") != 1 {
+		return "", validationError("email is invalid")
+	}
+	for _, r := range email {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", validationError("email is invalid")
+		}
+	}
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" {
+		return "", validationError("email is invalid")
+	}
+	return strings.ToLower(email), nil
+}
+
+func normaliseInvitationRole(raw string) (Role, error) {
+	role := strings.ToLower(strings.TrimSpace(raw))
+	switch Role(role) {
+	case RoleAdmin:
+		return RoleAdmin, nil
+	case RoleMember:
+		return RoleMember, nil
+	case "":
+		return "", validationError("role is required")
+	case RoleOwner:
+		return "", validationError("owner role cannot be invited")
+	default:
+		return "", validationError("role must be admin or member")
+	}
+}
+
+func normaliseMemberRole(raw string) (Role, error) {
+	role := strings.ToLower(strings.TrimSpace(raw))
+	switch Role(role) {
+	case RoleAdmin:
+		return RoleAdmin, nil
+	case RoleMember:
+		return RoleMember, nil
+	case "":
+		return "", validationError("role is required")
+	case RoleOwner:
+		return "", validationError("role cannot be changed to owner; use ownership transfer")
+	default:
+		return "", validationError("role must be admin or member")
+	}
+}
+
+func normaliseUUID(raw, what string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", validationError(what + " id is required")
+	}
+	if !uuidPattern.MatchString(id) {
+		return "", validationError(what + " id is invalid")
+	}
+	return strings.ToLower(id), nil
 }

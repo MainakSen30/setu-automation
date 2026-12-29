@@ -1,6 +1,6 @@
 //go:build integration
 
-package database
+package database_test
 
 import (
 	"bytes"
@@ -21,6 +21,7 @@ import (
 	"example.com/setu/internal/auth"
 	"example.com/setu/internal/config"
 	"example.com/setu/internal/httpserver"
+	. "example.com/setu/internal/platform/database"
 )
 
 // captureSender records verification emails in memory for assertions and never
@@ -95,7 +96,7 @@ func loadUserByEmail(t *testing.T, ctx context.Context, pool *pgxpool.Pool, emai
 }
 
 func TestAuthRegisterIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	sender := &captureSender{}
 	svc, _ := newAuthTestService(t, pool, sender)
 
@@ -262,7 +263,7 @@ func TestAuthRegisterIntegration(t *testing.T) {
 }
 
 func TestAuthVerifyEmailLifecycleIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	sender := &captureSender{}
 	svc, _ := newAuthTestService(t, pool, sender)
 	password := "correct horse battery staple"
@@ -407,7 +408,7 @@ func TestAuthVerifyEmailLifecycleIntegration(t *testing.T) {
 }
 
 func TestAuthLoginAndSessionIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	sender := &captureSender{}
 	svc, _ := newAuthTestService(t, pool, sender)
 	password := "correct horse battery staple"
@@ -702,7 +703,7 @@ func sha256Bytes(token string) []byte {
 }
 
 func TestAuthConcurrentRevocationIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	sender := &captureSender{}
 	svc, _ := newAuthTestService(t, pool, sender)
 	password := "correct horse battery staple"
@@ -815,7 +816,7 @@ func testHash(seed byte) []byte {
 }
 
 func TestAuthSchemaConstraintsIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 
 	var userID string
 	if err := pool.QueryRow(ctx, `
@@ -837,28 +838,28 @@ func TestAuthSchemaConstraintsIntegration(t *testing.T) {
 		INSERT INTO user_sessions (user_id, token_hash, csrf_token_hash, expires_at)
 		VALUES ($1, $2, $3, now() + interval '1 hour')
 	`, userID, sessionHash, testHash(3))
-	requirePgError(t, err, "23505", "user_sessions_token_hash_key")
+	RequirePgError(t, err, "23505", "user_sessions_token_hash_key")
 
 	_, err = pool.Exec(ctx, `
 		INSERT INTO user_sessions (user_id, token_hash, csrf_token_hash, expires_at)
 		VALUES ($1, $2, $3, now() + interval '1 hour')
 	`, userID, []byte("short"), testHash(4))
-	requirePgError(t, err, "23514", "user_sessions_token_hash_check")
+	RequirePgError(t, err, "23514", "user_sessions_token_hash_check")
 
 	_, err = pool.Exec(ctx, `
 		INSERT INTO user_sessions (user_id, token_hash, csrf_token_hash, created_at, expires_at)
 		VALUES ($1, $2, $3, now(), now())
 	`, userID, testHash(5), testHash(6))
-	requirePgError(t, err, "23514", "user_sessions_expiry_check")
+	RequirePgError(t, err, "23514", "user_sessions_expiry_check")
 
 	_, err = pool.Exec(ctx, `
 		INSERT INTO user_sessions (user_id, token_hash, csrf_token_hash, expires_at)
 		VALUES ('00000000-0000-7000-8000-000000000000', $1, $2, now() + interval '1 hour')
 	`, testHash(7), testHash(8))
-	requirePgError(t, err, "23503", "user_sessions_user_id_fkey")
+	RequirePgError(t, err, "23503", "user_sessions_user_id_fkey")
 
 	_, err = pool.Exec(ctx, "DELETE FROM users WHERE id = $1", userID)
-	requirePgError(t, err, "23001", "user_sessions_user_id_fkey")
+	RequirePgError(t, err, "23001", "user_sessions_user_id_fkey")
 
 	// Email verification tokens: at most one unconsumed token per user.
 	var tokenID string
@@ -873,7 +874,7 @@ func TestAuthSchemaConstraintsIntegration(t *testing.T) {
 		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
 		VALUES ($1, $2, now() + interval '1 hour')
 	`, userID, testHash(11))
-	requirePgError(t, err, "23505", "email_verification_tokens_one_unconsumed_per_user_idx")
+	RequirePgError(t, err, "23505", "email_verification_tokens_one_unconsumed_per_user_idx")
 
 	if _, err := pool.Exec(ctx, "UPDATE email_verification_tokens SET consumed_at = now() WHERE id = $1", tokenID); err != nil {
 		t.Fatalf("consume token: %v", err)
@@ -890,18 +891,18 @@ func TestAuthSchemaConstraintsIntegration(t *testing.T) {
 		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
 		VALUES ($1, $2, now() + interval '1 hour')
 	`, userID, testHash(13))
-	requirePgError(t, err, "23505", "email_verification_tokens_one_unconsumed_per_user_idx")
+	RequirePgError(t, err, "23505", "email_verification_tokens_one_unconsumed_per_user_idx")
 
 	_, err = pool.Exec(ctx, `
 		INSERT INTO email_verification_tokens (user_id, token_hash, expires_at)
 		VALUES ($1, $2, now() + interval '1 hour')
 	`, "00000000-0000-7000-8000-000000000000", testHash(14))
-	requirePgError(t, err, "23503", "email_verification_tokens_user_id_fkey")
+	RequirePgError(t, err, "23503", "email_verification_tokens_user_id_fkey")
 	_ = secondTokenID
 }
 
 func TestAuthHTTPFlowIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	sender := &captureSender{}
 	cfg := auth.Config{
 		Environment:     "development",

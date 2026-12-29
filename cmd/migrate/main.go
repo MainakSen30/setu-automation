@@ -16,7 +16,7 @@ import (
 
 const usage = `Usage: migrate [-path DIR] <command> [arguments]
 
-Apply and roll back Setu database migrations. Requires SETU_DATABASE_URL.
+Apply and roll back Setu database migrations. Requires SETU_MIGRATION_DATABASE_URL.
 
 Commands:
   up [N]         Apply all pending migrations, or the next N migrations
@@ -57,7 +57,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	cfg, err := database.LoadConfig()
+	cfg, err := database.LoadMigrationConfig()
 	if err != nil {
 		return err
 	}

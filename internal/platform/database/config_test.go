@@ -140,3 +140,52 @@ func TestConfigValidateRejectsEmptyURL(t *testing.T) {
 		t.Fatal("Validate() error = nil, want error")
 	}
 }
+
+func TestLoadMigrationConfigRequiresOnlyMigrationURL(t *testing.T) {
+	t.Setenv(envDatabaseURL, validDatabaseURL)
+	t.Setenv(envMigrationDatabaseURL, "")
+
+	_, err := LoadMigrationConfig()
+	if err == nil {
+		t.Fatal("LoadMigrationConfig() error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), envMigrationDatabaseURL) {
+		t.Errorf("error = %q, want mention of %s", err, envMigrationDatabaseURL)
+	}
+}
+
+func TestLoadMigrationConfigDefaultsAndIgnoresRuntimeSettings(t *testing.T) {
+	const migrationURL = "postgres://setu_migrator:migration-secret@localhost:5432/setu?sslmode=disable"
+	t.Setenv(envDatabaseURL, "postgres://setu_runtime:runtime-secret@localhost:5432/setu?sslmode=disable")
+	t.Setenv(envMigrationDatabaseURL, migrationURL)
+	t.Setenv(envDatabaseMaxConns, "not-a-number")
+	t.Setenv(envDatabaseMinConns, "-1")
+	t.Setenv(envDatabaseMaxConnLife, "not-a-duration")
+
+	cfg, err := LoadMigrationConfig()
+	if err != nil {
+		t.Fatalf("LoadMigrationConfig() error = %v", err)
+	}
+	if cfg.URL != migrationURL {
+		t.Errorf("URL = %q, want %q", cfg.URL, migrationURL)
+	}
+	if cfg.MaxConns != defaultMaxConns || cfg.MinConns != defaultMinConns || cfg.MaxConnLifetime != defaultMaxConnLifetime {
+		t.Errorf("migration pool defaults = (%d, %d, %v), want defaults", cfg.MaxConns, cfg.MinConns, cfg.MaxConnLifetime)
+	}
+}
+
+func TestLoadMigrationConfigRejectsInvalidURLAndRedacts(t *testing.T) {
+	const secret = "migration-secret"
+	t.Setenv(envMigrationDatabaseURL, "postgres://setu_migrator:"+secret+"@localhost:notaport/setu")
+
+	_, err := LoadMigrationConfig()
+	if err == nil {
+		t.Fatal("LoadMigrationConfig() error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), envMigrationDatabaseURL) {
+		t.Errorf("error = %q, want mention of %s", err, envMigrationDatabaseURL)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Errorf("error leaks password: %q", err)
+	}
+}

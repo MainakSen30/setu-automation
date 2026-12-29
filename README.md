@@ -91,7 +91,8 @@ The intended workflow for a Setu user:
 - Explicit versioned SQL migration runner (`cmd/migrate`, using `golang-migrate` v4) with `up`, `down`, `version` and `force` commands.
 - Migrations: `000001_baseline` (no schema objects), `000002_identity_and_organisations` (`users`, `organisations`, `organisation_memberships`), `000003_authentication` (`user_sessions`, `email_verification_tokens`) and `000004_tenant_isolation_rls` (context helpers, RLS policies, `SECURITY DEFINER` helpers, runtime grants).
 - Database-enforced tenant isolation foundation: separate non-owner runtime role `setu_runtime` with RLS enabled on `organisations`, `organisation_memberships` and `organisation_invitations`; transaction-local user/organisation context (`setu.user_id`, `setu.organisation_id`) set with parameterised `set_config(..., true)`; RLS policy helpers with fixed empty `search_path`; no RLS on global auth tables; membership, invitation and ownership operations run through narrow `SECURITY DEFINER` functions with empty `search_path`, fully qualified objects, revoked `PUBLIC` execute and runtime-only grants. Invitations use a composite tenant foreign key to memberships and are visible only to active owners/admins in matching organisation context; the runtime role has `SELECT`-only privileges on all three tenant tables. Verified cross-tenant denial, pool commit/rollback isolation, concurrent isolation, runtime role privilege restrictions and runtime HTTP flows in integration tests.
-- Local PostgreSQL development container (`compose.yaml`) and `.env.example` placeholder variables.
+- Local PostgreSQL development container (`compose.yaml`), multi-stage non-root `Dockerfile`, explicit `Makefile` Compose targets and `.env.example` placeholder variables (P1.2).
+- GitHub Actions CI (`.github/workflows/ci.yml`, P1.3) on pull requests, pushes to `setu-backend` and manual dispatch: Go format/vet/unit/race/build gates, PostgreSQL 18 integration and race-integration tests under separate migration/runtime roles with no skipped tests, a disposable legacy-ownership upgrade fixture, Docker image build and `/health` smoke test with a report-only Trivy scan, isolated Compose/Makefile target verification, pinned `govulncheck` (report-only for pre-existing Go 1.26.1 standard-library advisories) and PR-only dependency review. No image publishing or deployment. See [Continuous integration](#continuous-integration).
 - Unit tests for configuration, HTTP routing/auth/organisation/membership handlers, password hashing, token generation, validation, slug canonicalisation, role helpers, invitation TTL/email/role/token/delivery helpers, rate limiting, auth config and email outbox behaviour, plus opt-in integration tests against a disposable PostgreSQL test database (schema, constraints, migration rollback, auth/session lifecycle, organisation creation/listing/context resolution, membership/invitation lifecycle, permission matrix, token secrecy, concurrent acceptance/transfer/owner protection, tenant security, and end-to-end HTTP auth/organisation/membership/invitation flows).
 
 ### Planned capabilities (not implemented)
@@ -182,10 +183,15 @@ setu/
 │   ├── PRODUCT.md               # Product brief: problem, market, hypotheses, MVP scope, discovery questions
 │   ├── ARCHITECTURE.md          # Technical architecture proposal
 │   ├── DATABASE.md              # PostgreSQL setup, pool usage, migrations, schema and tests
-│   └── LOCAL_DEVELOPMENT.md     # Docker Compose/Colima local workflow, role bootstrap and tests
+│   └── LOCAL_DEVELOPMENT.md     # Docker Compose/Colima local workflow, role bootstrap, tests and CI policy
 ├── scripts/
 │   ├── bootstrap-local-db.sql   # Idempotent local role/schema-owner bootstrap (development only)
-│   └── create-test-db.sql       # Creates the disposable setu_test database for integration tests
+│   ├── create-test-db.sql       # Creates the disposable setu_test database for integration tests
+│   ├── verify-compose-config.sh # Asserts Compose JSON credential/role/hardening invariants
+│   └── verify-legacy-bootstrap.sh # Verifies pre-P1.2 ownership upgrade on a throwaway DB container
+├── .github/
+│   └── workflows/
+│       └── ci.yml               # GitHub Actions CI quality, integration, Docker, Compose and security gates
 ├── web/
 │   └── README.md                # Frontend placeholder — Next.js app not initialised yet
 ├── .dockerignore                # Build-context excludes (secrets, git, non-image files)
@@ -214,7 +220,7 @@ The Go module path `example.com/setu` is a temporary placeholder until the canon
 
 ### Requirements
 
-- **Go 1.26.1 or newer** (required by the `go` directive in `go.mod`).
+- **Go 1.26.1 or newer** (required by the `go` directive in `go.mod`). CI and `Dockerfile` pin **exactly `1.26.1`** (`GO_VERSION` and `golang:1.26.1-alpine`) so builds match the tested toolchain; use `go1.26.1` locally to reproduce CI at the toolchain level.
 - `curl` (optional, for checking the health endpoint).
 - **PostgreSQL 18** for the API, migrations and database integration tests: Docker with Compose (Docker Desktop, Colima or OrbStack) or a local PostgreSQL 18 instance.
 - `make` (optional; wraps the Docker Compose commands).
@@ -406,6 +412,7 @@ Database validation errors never include the connection URL or password. Unsuppo
 | `SETU_RUNTIME_DB_PASSWORD` | Required (no default) | Local-only password for the restricted `setu_runtime` role, used by `bootstrap` and the `api` service (never passed to the migration container). |
 | `SETU_ENV`, `SETU_AUTH_COOKIE_SECURE`, `SETU_INVITATION_TTL` | `development`, `false`, `168h` | Local API overrides from `.env` for plain-HTTP development only. |
 | `SETU_MIGRATION_DATABASE_URL`, `SETU_DATABASE_URL` | — | Host-side Go commands only; Compose builds in-container URLs using hostname `postgres`. |
+| `SETU_POSTGRES_VOLUME`, `SETU_DEV_EMAIL_VOLUME` | `setu_postgres_data`, `setu_dev_email_data` | Explicit named-volume names. Override together with a non-default Compose project name (`COMPOSE_PROJECT`) and `COMPOSE_ENV_FILE` for isolated runs/CI so default volumes are never touched. |
 
 These settings are for local development only. Use URL-safe local passwords (letters, digits, `-`, `_`) because Compose interpolates them into database URLs. `.env` is ignored by Git; keep it mode `0600`. Container credentials are local-only and visible to the local Docker daemon. Configuration for Redis, production secrets and telemetry will be added alongside those features and documented here.
 
@@ -472,6 +479,31 @@ For a local PostgreSQL 18 instance outside Compose, create a migration role/owne
 
 ---
 
+## Continuous integration
+
+CI is defined in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) for GitHub-hosted `ubuntu-latest` runners and targets Go `1.26.1` with `actions/setup-go` module caching. It triggers on:
+
+- **Pull requests** targeting any branch.
+- **Pushes** to `setu-backend` (the repository's default/primary branch on GitHub, verified via the remote API).
+- **Manual runs** (`workflow_dispatch`).
+
+Jobs (permissions default to read-only `contents: read`, checkout uses `persist-credentials: false`, and every external action is pinned to a full commit SHA; the repository also enforces `sha_pinning_required`):
+
+| Job (check name) | Runs | What it checks |
+| --- | --- | --- |
+| `go-quality` (**Go quality gates**) | PR, push, manual | `go mod verify`, `gofmt -l .` clean, `go test -count=1 ./...`, `go test -race -count=1 ./...`, `go vet ./...`, `go vet -tags integration ./...`, builds of `./cmd/api` and `./cmd/migrate`. |
+| `integration` (**PostgreSQL integration tests**) | PR, push, manual | Disposable `postgres:18-alpine` container with per-run random masked passwords and dynamic `127.0.0.1` port; bootstrap SQL (run twice) + `create-test-db.sql`; role-attribute/ownership assertions; explicit `cmd/migrate up` as `setu_migration`; `go test -tags integration -count=1 -v ./...` and `go test -race -tags integration -count=1 -v ./internal/platform/database` with any `--- SKIP` treated as failure; `scripts/verify-legacy-bootstrap.sh`; `if: always()` container cleanup. |
+| `docker` (**Docker build and smoke test**) | PR, push, manual | Builds existing `Dockerfile` locally (never pushed); verifies UID/GID `10001:10001`, both binaries, no source/compiler, matching `migrations/`; runs one-shot `setu-migrate up` and non-root hardened `setu-api` on an isolated network against disposable PostgreSQL and checks `GET /health`; runs Trivy (report-only) into job summary; `if: always()` cleanup. |
+| `compose-make` (**Compose and Makefile verification**) | PR, push, manual | Checks rendered `docker compose --profile tools config` via `scripts/verify-compose-config.sh` (API/migration credential separation, no privileged mode/Docker socket/host networking, `127.0.0.1` bindings, hardening); checks default port/volume defaults separately; executes real Makefile targets (`build`, `db-up`, `bootstrap` twice, `migrate`, `api-up`, `/health`, `test-db`, `test-integration`, `stop`, `down`) in a unique `COMPOSE_PROJECT` with a temporary `COMPOSE_ENV_FILE`, random ports and unique volumes, never touching default volumes; scoped `if: always()` cleanup. |
+| `govulncheck` (**Go vulnerability check**) | PR, push, manual | Installs `govulncheck@v1.11.0` (pinned). Exit `0` passes; exit `3` (known advisories) is **report-only** (warning + job summary) under the documented baseline policy; any other exit code **fails**. |
+| `dependency-review` (**Dependency review**) | **Pull requests only** | SHA-pinned `actions/dependency-review-action`: fails on newly introduced `high`/`critical` vulnerabilities in `runtime` scope; license gating disabled (no license policy yet). Requires GitHub Dependency Graph (enabled on the repo). |
+
+**Security policy summary:** govulncheck on Go `1.26.1` currently reports **24 reachable standard-library advisories** fixed in later Go `1.26.x` patches (up to `go1.26.12`), and Trivy reports Alpine/Go-binary advisories for the pinned `1.26.1` base image. They are report-only so pre-existing toolchain patch findings do not mask PR regressions; execution/scanner errors still fail. **Recommended follow-up (not done in P1.3):** upgrade `go.mod`, `Dockerfile` and CI `GO_VERSION` together to a current patched `1.26.x` release and then make govulncheck exit `3` blocking. Scans never guarantee security. See [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md#continuous-integration-github-actions) for triage rules and local reproduction commands.
+
+**Branch protection is not enabled.** Required status checks must be configured in GitHub repository settings by an admin; recommended check names and settings are listed in [docs/LOCAL_DEVELOPMENT.md](docs/LOCAL_DEVELOPMENT.md#branch-protection-recommended-not-enabled). **`web/` is a placeholder only — there is intentionally no frontend CI.**
+
+---
+
 ## Engineering principles
 
 - **Modular monolith before microservices.** Keep one codebase and one deployment unit with clear internal boundaries until real operational pressure justifies splitting anything.
@@ -491,7 +523,7 @@ For a local PostgreSQL 18 instance outside Compose, create a migration role/owne
 | Phase | Focus | Status |
 | --- | --- | --- |
 | **P0** | **Product discovery and validation.** Interview manufacturers in candidate segments; validate problem severity, workflows, buying process, willingness to pay and connector feasibility. Exit with an evidence-backed initial segment, workflow set and connector list. | In progress |
-| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL foundation, versioned migrations, identity/organisation schema, email/password authentication with session management, organisation creation/listing/context resolution, membership lifecycle/invitations, and RLS/role-based tenant isolation foundation are in place. Next: production email provider and outbox/key-management decision, credential encryption foundation, CI. | In progress (scaffold, PostgreSQL foundation, core schema, P1.1c authentication, P1.1d organisation lifecycle, P1.1e database tenant-isolation foundation and P1.1f membership lifecycle & invitations complete) |
+| **P1** | **Go backend foundation.** Repository scaffold, configuration, HTTP server, logging and graceful shutdown. PostgreSQL foundation, versioned migrations, identity/organisation schema, email/password authentication with session management, organisation creation/listing/context resolution, membership lifecycle/invitations, and RLS/role-based tenant isolation foundation are in place. P1.2 added the local Docker/Compose stack with separated database roles; P1.3 added GitHub Actions CI and automated quality gates. Next: production email provider and outbox/key-management decision, credential encryption foundation. | In progress (scaffold, PostgreSQL foundation, core schema, P1.1c authentication, P1.1d organisation lifecycle, P1.1e database tenant-isolation foundation, P1.1f membership lifecycle & invitations, P1.2 local Docker/Compose stack and P1.3 CI quality gates complete) |
 | **P2** | **Initial application connectors.** Connector contract and registry, first cloud connectors (Excel, Zoho Inventory) with OAuth, connection testing and initial triggers/actions. | Not started |
 | **P3** | **Workflow execution engine.** Workflow definitions and versioning, trigger management, field mapping, background workers, retries, failure classification, dead-letter handling, execution history and manual recovery. | Not started |
 | **P4** | **Local Tally connector.** Go local connector agent with outbound secure connection, TallyPrime integration, enrolment and revocation, and an end-to-end Tally workflow. | Not started |
@@ -510,6 +542,7 @@ For a local PostgreSQL 18 instance outside Compose, create a migration role/owne
 - No workflow execution, background processing, retries or execution history exist.
 - PostgreSQL connection-pool, migration tooling, the identity/organisation schema (`users`, `organisations`, `organisation_memberships`) and authentication/session tables (`user_sessions`, `email_verification_tokens`) exist, and the API performs email/password registration, email verification, login, logout and current-user lookup with hashed passwords, hashed opaque session tokens, CSRF protection and in-process rate limits. It also supports creating an organisation with an initial active owner, listing the caller's active organisations and resolving an organisation context from `X-Organisation-ID`.
 - There is no production email provider yet (registration and invitation creation fail safely with `503` unless the development file outbox is configured outside production), no retryable invitation-delivery outbox (synchronous delivery inside the creation transaction; durable retry is blocked on a recoverable-token key-management decision), no verification-resend or password-reset endpoints, and rate limits are per-process only. Organisation membership lifecycle and invitations (invite/list/revoke/accept, member listing, role change, suspend/reactivate/remove, ownership transfer) are implemented with database-enforced permissions and RLS on `organisations`, `organisation_memberships` and `organisation_invitations`, but organisation switching/deletion, tenant-scoped repositories for business tables, business-domain tables, Redis and frontend do not exist, so multi-tenancy is still incomplete: future tenant-owned tables still need policies and scoped repositories, and production security hardening/operations remain incomplete.
+- GitHub Actions CI (P1.3) gates code quality, integration/RLS behaviour, Docker build/smoke and Compose/Makefile invariants, but branch protection is **not yet enabled** on GitHub, govulncheck/Trivy findings are **report-only** under the documented Go `1.26.1` baseline policy, there is no frontend CI (`web/` is a placeholder) and no image publishing or deployment.
 - The market segments, ideal customer profile, workflows, MVP scope and connector choices in `docs/PRODUCT.md` are hypotheses awaiting validation.
 - The architecture in `docs/ARCHITECTURE.md` is a proposal; only the minimal API foundation, PostgreSQL tooling and the core identity/organisation schema are implemented.
 

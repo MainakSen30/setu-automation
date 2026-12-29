@@ -17,9 +17,19 @@ import (
 )
 
 type stubOrganisationService struct {
-	create  func(context.Context, string, organisation.CreateInput) (organisation.CreateResult, error)
-	list    func(context.Context, string) ([]organisation.Listing, error)
-	resolve func(context.Context, string, string) (organisation.Context, error)
+	create           func(context.Context, string, organisation.CreateInput) (organisation.CreateResult, error)
+	list             func(context.Context, string) ([]organisation.Listing, error)
+	resolve          func(context.Context, string, string) (organisation.Context, error)
+	members          func(context.Context, organisation.Context) ([]organisation.Member, error)
+	updateRole       func(context.Context, organisation.Context, string, string) (organisation.Member, error)
+	suspend          func(context.Context, organisation.Context, string) (organisation.Member, error)
+	reactivate       func(context.Context, organisation.Context, string) (organisation.Member, error)
+	remove           func(context.Context, organisation.Context, string) error
+	transfer         func(context.Context, organisation.Context, string) (organisation.OwnershipTransferResult, error)
+	createInvitation func(context.Context, organisation.Context, organisation.CreateInvitationInput) (organisation.Invitation, error)
+	listInvitations  func(context.Context, organisation.Context) ([]organisation.Invitation, error)
+	revokeInvitation func(context.Context, organisation.Context, string) error
+	acceptInvitation func(context.Context, string, string) (organisation.AcceptInvitationResult, error)
 }
 
 func (s *stubOrganisationService) Create(ctx context.Context, userID string, input organisation.CreateInput) (organisation.CreateResult, error) {
@@ -41,6 +51,76 @@ func (s *stubOrganisationService) ResolveContext(ctx context.Context, userID, ra
 		return s.resolve(ctx, userID, rawOrganisationID)
 	}
 	return organisation.Context{}, errors.New("resolve not configured")
+}
+
+func (s *stubOrganisationService) ListMembers(ctx context.Context, orgCtx organisation.Context) ([]organisation.Member, error) {
+	if s.members != nil {
+		return s.members(ctx, orgCtx)
+	}
+	return nil, errors.New("list members not configured")
+}
+
+func (s *stubOrganisationService) UpdateMemberRole(ctx context.Context, orgCtx organisation.Context, membershipID, role string) (organisation.Member, error) {
+	if s.updateRole != nil {
+		return s.updateRole(ctx, orgCtx, membershipID, role)
+	}
+	return organisation.Member{}, errors.New("update role not configured")
+}
+
+func (s *stubOrganisationService) SuspendMember(ctx context.Context, orgCtx organisation.Context, membershipID string) (organisation.Member, error) {
+	if s.suspend != nil {
+		return s.suspend(ctx, orgCtx, membershipID)
+	}
+	return organisation.Member{}, errors.New("suspend not configured")
+}
+
+func (s *stubOrganisationService) ReactivateMember(ctx context.Context, orgCtx organisation.Context, membershipID string) (organisation.Member, error) {
+	if s.reactivate != nil {
+		return s.reactivate(ctx, orgCtx, membershipID)
+	}
+	return organisation.Member{}, errors.New("reactivate not configured")
+}
+
+func (s *stubOrganisationService) RemoveMember(ctx context.Context, orgCtx organisation.Context, membershipID string) error {
+	if s.remove != nil {
+		return s.remove(ctx, orgCtx, membershipID)
+	}
+	return errors.New("remove not configured")
+}
+
+func (s *stubOrganisationService) TransferOwnership(ctx context.Context, orgCtx organisation.Context, membershipID string) (organisation.OwnershipTransferResult, error) {
+	if s.transfer != nil {
+		return s.transfer(ctx, orgCtx, membershipID)
+	}
+	return organisation.OwnershipTransferResult{}, errors.New("transfer not configured")
+}
+
+func (s *stubOrganisationService) CreateInvitation(ctx context.Context, orgCtx organisation.Context, input organisation.CreateInvitationInput) (organisation.Invitation, error) {
+	if s.createInvitation != nil {
+		return s.createInvitation(ctx, orgCtx, input)
+	}
+	return organisation.Invitation{}, errors.New("create invitation not configured")
+}
+
+func (s *stubOrganisationService) ListInvitations(ctx context.Context, orgCtx organisation.Context) ([]organisation.Invitation, error) {
+	if s.listInvitations != nil {
+		return s.listInvitations(ctx, orgCtx)
+	}
+	return nil, errors.New("list invitations not configured")
+}
+
+func (s *stubOrganisationService) RevokeInvitation(ctx context.Context, orgCtx organisation.Context, invitationID string) error {
+	if s.revokeInvitation != nil {
+		return s.revokeInvitation(ctx, orgCtx, invitationID)
+	}
+	return errors.New("revoke invitation not configured")
+}
+
+func (s *stubOrganisationService) AcceptInvitation(ctx context.Context, userID, token string) (organisation.AcceptInvitationResult, error) {
+	if s.acceptInvitation != nil {
+		return s.acceptInvitation(ctx, userID, token)
+	}
+	return organisation.AcceptInvitationResult{}, errors.New("accept invitation not configured")
 }
 
 func orgTestAuthStub(userID string) *stubAuthService {

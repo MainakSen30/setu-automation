@@ -1,6 +1,6 @@
 //go:build integration
 
-package database
+package database_test
 
 import (
 	"bytes"
@@ -22,6 +22,7 @@ import (
 	"example.com/setu/internal/config"
 	"example.com/setu/internal/httpserver"
 	"example.com/setu/internal/organisation"
+	. "example.com/setu/internal/platform/database"
 )
 
 func insertActiveUser(t *testing.T, ctx context.Context, pool *pgxpool.Pool, email, displayName string) string {
@@ -48,7 +49,7 @@ func newOrganisationTestService(t *testing.T, pool *pgxpool.Pool) *organisation.
 }
 
 func TestOrganisationCreateIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	svc := newOrganisationTestService(t, pool)
 	owner := insertActiveUser(t, ctx, pool, "owner@example.com", "Owner")
 	other := insertActiveUser(t, ctx, pool, "other@example.com", "Other")
@@ -99,10 +100,10 @@ func TestOrganisationCreateIntegration(t *testing.T) {
 	if membershipID != result.Membership.ID || userID != owner || role != "owner" || status != "active" || membershipVersion != 7 {
 		t.Errorf("stored membership = (%q, %q, %q, %q, v%d), want active owner %q for user %q, UUIDv7", membershipID, userID, role, status, membershipVersion, result.Membership.ID, owner)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
 		t.Errorf("organisations count = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
 		t.Errorf("memberships count = %d, want 1", got)
 	}
 
@@ -115,13 +116,13 @@ func TestOrganisationCreateIntegration(t *testing.T) {
 	if !errors.Is(err, organisation.ErrSlugTaken) {
 		t.Fatalf("duplicate Create() error = %v, want ErrSlugTaken", err)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations WHERE slug = $1 AND name = $2", "acme-manufacturing", "Acme Manufacturing"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations WHERE slug = $1 AND name = $2", "acme-manufacturing", "Acme Manufacturing"); got != 1 {
 		t.Errorf("original organisation count after duplicate = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
 		t.Errorf("organisations count after duplicate = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships WHERE user_id = $1", other); got != 0 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships WHERE user_id = $1", other); got != 0 {
 		t.Errorf("duplicate creator memberships = %d, want 0", got)
 	}
 
@@ -139,13 +140,13 @@ func TestOrganisationCreateIntegration(t *testing.T) {
 	if errors.Is(err, organisation.ErrSlugTaken) || organisation.IsValidationError(err) {
 		t.Errorf("Create(non-existent user) error = %v, want internal database error", err)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations WHERE slug = $1", "rollback-org"); got != 0 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations WHERE slug = $1", "rollback-org"); got != 0 {
 		t.Errorf("orphaned organisation rows after rollback = %d, want 0", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
 		t.Errorf("organisations count after rollback = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
 		t.Errorf("memberships count after rollback = %d, want 1", got)
 	}
 
@@ -160,16 +161,16 @@ func TestOrganisationCreateIntegration(t *testing.T) {
 			t.Errorf("%s: error = %v, want *organisation.ValidationError", name, err)
 		}
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
 		t.Errorf("organisations count after validation failures = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
 		t.Errorf("memberships count after validation failures = %d, want 1", got)
 	}
 }
 
 func TestOrganisationCreateConcurrentSlugIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	svc := newOrganisationTestService(t, pool)
 
 	const workers = 8
@@ -225,13 +226,13 @@ func TestOrganisationCreateConcurrentSlugIntegration(t *testing.T) {
 	if successes != 1 || slugTaken != workers-1 {
 		t.Errorf("concurrent results = (%d successes, %d ErrSlugTaken), want (1, %d)", successes, slugTaken, workers-1)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations WHERE slug = $1", "shared-org"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations WHERE slug = $1", "shared-org"); got != 1 {
 		t.Errorf("organisations with shared slug = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 1 {
 		t.Errorf("total organisations = %d, want 1", got)
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisation_memberships"); got != 1 {
 		t.Errorf("total memberships = %d, want 1", got)
 	}
 	if winnerOrgID != "" {
@@ -251,7 +252,7 @@ func TestOrganisationCreateConcurrentSlugIntegration(t *testing.T) {
 }
 
 func TestOrganisationListIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	svc := newOrganisationTestService(t, pool)
 
 	user := insertActiveUser(t, ctx, pool, "member@example.com", "Member")
@@ -270,33 +271,33 @@ func TestOrganisationListIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create(acme) error = %v", err)
 	}
-	orgB, _ := createOrgWithOwner(t, ctx, pool, "Beta", "beta", otherOwner)
-	adminMembershipID := insertMembership(t, ctx, pool, orgB, user, "admin", "active")
+	orgB, _ := CreateOrgWithOwner(t, ctx, pool, "Beta", "beta", otherOwner)
+	adminMembershipID := InsertMembership(t, ctx, pool, orgB, user, "admin", "active")
 
 	// Suspended organisation (active membership).
-	orgSuspended, _ := createOrgWithOwner(t, ctx, pool, "Gamma", "gamma", otherOwner)
-	insertMembership(t, ctx, pool, orgSuspended, user, "member", "active")
+	orgSuspended, _ := CreateOrgWithOwner(t, ctx, pool, "Gamma", "gamma", otherOwner)
+	InsertMembership(t, ctx, pool, orgSuspended, user, "member", "active")
 	if _, err := pool.Exec(ctx, "UPDATE organisations SET status = 'suspended' WHERE id = $1", orgSuspended); err != nil {
 		t.Fatalf("suspend organisation: %v", err)
 	}
 	// Disabled organisation (active membership).
-	orgDisabled, _ := createOrgWithOwner(t, ctx, pool, "Delta", "delta", otherOwner)
-	insertMembership(t, ctx, pool, orgDisabled, user, "member", "active")
+	orgDisabled, _ := CreateOrgWithOwner(t, ctx, pool, "Delta", "delta", otherOwner)
+	InsertMembership(t, ctx, pool, orgDisabled, user, "member", "active")
 	if _, err := pool.Exec(ctx, "UPDATE organisations SET status = 'disabled' WHERE id = $1", orgDisabled); err != nil {
 		t.Fatalf("disable organisation: %v", err)
 	}
 	// Suspended membership in an active organisation.
-	orgSuspendedMember, _ := createOrgWithOwner(t, ctx, pool, "Epsilon", "epsilon", otherOwner)
-	insertMembership(t, ctx, pool, orgSuspendedMember, user, "member", "suspended")
+	orgSuspendedMember, _ := CreateOrgWithOwner(t, ctx, pool, "Epsilon", "epsilon", otherOwner)
+	InsertMembership(t, ctx, pool, orgSuspendedMember, user, "member", "suspended")
 	// Invited membership in an active organisation.
-	orgInvited, _ := createOrgWithOwner(t, ctx, pool, "Zeta", "zeta", otherOwner)
-	insertMembership(t, ctx, pool, orgInvited, user, "member", "invited")
+	orgInvited, _ := CreateOrgWithOwner(t, ctx, pool, "Zeta", "zeta", otherOwner)
+	InsertMembership(t, ctx, pool, orgInvited, user, "member", "invited")
 	// Active organisation where the user has no membership.
-	createOrgWithOwner(t, ctx, pool, "Eta", "eta", otherOwner)
+	CreateOrgWithOwner(t, ctx, pool, "Eta", "eta", otherOwner)
 
 	// Active membership with the member role.
-	orgMember, _ := createOrgWithOwner(t, ctx, pool, "Theta", "theta", otherOwner)
-	memberMembershipID := insertMembership(t, ctx, pool, orgMember, user, "member", "active")
+	orgMember, _ := CreateOrgWithOwner(t, ctx, pool, "Theta", "theta", otherOwner)
+	memberMembershipID := InsertMembership(t, ctx, pool, orgMember, user, "member", "active")
 
 	// Fix created_at ordering so expected ORDER BY created_at, id is explicit.
 	fix := map[string]string{
@@ -352,7 +353,7 @@ func TestOrganisationListIntegration(t *testing.T) {
 }
 
 func TestOrganisationContextResolutionIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	svc := newOrganisationTestService(t, pool)
 
 	owner := insertActiveUser(t, ctx, pool, "owner@example.com", "Owner")
@@ -367,16 +368,16 @@ func TestOrganisationContextResolutionIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create(acme) error = %v", err)
 	}
-	adminMembershipID := insertMembership(t, ctx, pool, orgA.Organisation.ID, adminUser, "admin", "active")
-	memberMembershipID := insertMembership(t, ctx, pool, orgA.Organisation.ID, memberUser, "member", "active")
-	insertMembership(t, ctx, pool, orgA.Organisation.ID, suspendedUser, "member", "suspended")
-	insertMembership(t, ctx, pool, orgA.Organisation.ID, invitedUser, "member", "invited")
+	adminMembershipID := InsertMembership(t, ctx, pool, orgA.Organisation.ID, adminUser, "admin", "active")
+	memberMembershipID := InsertMembership(t, ctx, pool, orgA.Organisation.ID, memberUser, "member", "active")
+	InsertMembership(t, ctx, pool, orgA.Organisation.ID, suspendedUser, "member", "suspended")
+	InsertMembership(t, ctx, pool, orgA.Organisation.ID, invitedUser, "member", "invited")
 
 	orgB, err := svc.Create(ctx, otherOwner, organisation.CreateInput{Name: "Beta", Slug: "beta"})
 	if err != nil {
 		t.Fatalf("Create(beta) error = %v", err)
 	}
-	adminInBMembershipID := insertMembership(t, ctx, pool, orgB.Organisation.ID, adminUser, "member", "active")
+	adminInBMembershipID := InsertMembership(t, ctx, pool, orgB.Organisation.ID, adminUser, "member", "active")
 
 	// Valid resolution uses the stored active membership/organisation and
 	// accepts uppercase UUID input by canonicalising it.
@@ -489,7 +490,7 @@ func TestOrganisationContextResolutionIntegration(t *testing.T) {
 }
 
 func TestOrganisationHTTPFlowIntegration(t *testing.T) {
-	pool, ctx := migratedTestPool(t)
+	pool, ctx := MigratedTestPool(t)
 	sender := &captureSender{}
 	authSvc, authCfg := newAuthTestService(t, pool, sender)
 	orgSvc := newOrganisationTestService(t, pool)
@@ -554,7 +555,7 @@ func TestOrganisationHTTPFlowIntegration(t *testing.T) {
 	if rec.Code != http.StatusForbidden || strings.TrimSpace(rec.Body.String()) != `{"error":"invalid csrf token"}` {
 		t.Fatalf("create without CSRF = %d %s, want 403 invalid csrf token", rec.Code, rec.Body.String())
 	}
-	if got := countRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 0 {
+	if got := CountRows(t, ctx, pool, "SELECT count(*) FROM organisations"); got != 0 {
 		t.Fatalf("organisations after CSRF rejection = %d, want 0", got)
 	}
 	noAuth := serve(http.MethodPost, "/api/v1/organisations", createBody, nil, csrf1.Value, "")

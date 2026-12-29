@@ -11,6 +11,36 @@ var (
 	// user has no active membership in an active organisation. Callers must not
 	// distinguish between those cases.
 	ErrAccessDenied = errors.New("organisation access denied")
+	// ErrPermissionDenied is returned when the authenticated member lacks the
+	// role required for a management action.
+	ErrPermissionDenied = errors.New("permission denied")
+	// ErrMembershipNotFound is returned when a membership does not exist in the
+	// current organisation.
+	ErrMembershipNotFound = errors.New("membership not found")
+	// ErrInvitationNotFound is returned when an invitation does not exist in the
+	// current organisation.
+	ErrInvitationNotFound = errors.New("invitation not found")
+	// ErrInvitationInvalid is returned for unknown, expired, revoked, consumed
+	// or mismatched invitations. Callers must not distinguish these cases.
+	ErrInvitationInvalid = errors.New("invalid or expired invitation")
+	// ErrInvitationNotPending is returned when revoking an accepted or already
+	// revoked invitation.
+	ErrInvitationNotPending = errors.New("invitation is not pending")
+	// ErrInvitationExists is returned when another pending invitation for the
+	// same organisation and email wins a concurrent race.
+	ErrInvitationExists = errors.New("invitation already pending")
+	// ErrAlreadyMember is returned when accepting an invitation for an email
+	// that already has a membership in the organisation.
+	ErrAlreadyMember = errors.New("already a member")
+	// ErrInvalidMembershipState is returned when the current membership status
+	// does not allow the requested transition.
+	ErrInvalidMembershipState = errors.New("membership state does not allow this action")
+	// ErrLastOwner is returned when a change would leave an organisation without
+	// an active owner.
+	ErrLastOwner = errors.New("organisation must have at least one active owner")
+	// ErrInvitationDeliveryUnavailable is returned when no invitation delivery
+	// mechanism is configured or delivery fails.
+	ErrInvitationDeliveryUnavailable = errors.New("email delivery unavailable")
 )
 
 // ValidationError is a safe, client-facing validation failure. Messages never

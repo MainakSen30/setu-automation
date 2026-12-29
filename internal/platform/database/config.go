@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	envDatabaseURL         = "SETU_DATABASE_URL"
-	envDatabaseMaxConns    = "SETU_DATABASE_MAX_CONNS"
-	envDatabaseMinConns    = "SETU_DATABASE_MIN_CONNS"
-	envDatabaseMaxConnLife = "SETU_DATABASE_MAX_CONN_LIFETIME"
+	envDatabaseURL          = "SETU_DATABASE_URL"
+	envMigrationDatabaseURL = "SETU_MIGRATION_DATABASE_URL"
+	envDatabaseMaxConns     = "SETU_DATABASE_MAX_CONNS"
+	envDatabaseMinConns     = "SETU_DATABASE_MIN_CONNS"
+	envDatabaseMaxConnLife  = "SETU_DATABASE_MAX_CONN_LIFETIME"
 
 	defaultMaxConns        = 10
 	defaultMinConns        = 0
@@ -39,7 +40,8 @@ type Config struct {
 	MaxConnLifetime time.Duration
 }
 
-// LoadConfig reads database configuration from the environment.
+// LoadConfig reads runtime API database configuration from the environment.
+// The runtime connection is never borrowed from the migration configuration.
 //
 // SETU_DATABASE_URL is required. Optional variables and their defaults:
 //
@@ -83,6 +85,26 @@ func LoadConfig() (Config, error) {
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadMigrationConfig reads the schema migration connection from the
+// environment. Only SETU_MIGRATION_DATABASE_URL is accepted; the runtime URL
+// is never used as a fallback. Pool settings do not apply to the migrator.
+func LoadMigrationConfig() (Config, error) {
+	rawURL := strings.TrimSpace(os.Getenv(envMigrationDatabaseURL))
+	if rawURL == "" {
+		return Config{}, fmt.Errorf("%s is required", envMigrationDatabaseURL)
+	}
+	cfg := Config{
+		URL:             rawURL,
+		MaxConns:        defaultMaxConns,
+		MinConns:        defaultMinConns,
+		MaxConnLifetime: defaultMaxConnLifetime,
+	}
+	if err := validateURL(rawURL); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", envMigrationDatabaseURL, err)
 	}
 	return cfg, nil
 }

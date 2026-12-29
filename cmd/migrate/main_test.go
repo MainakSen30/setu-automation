@@ -35,7 +35,7 @@ func TestParseCommand(t *testing.T) {
 func TestRunArgumentErrors(t *testing.T) {
 	// Argument errors must be reported before configuration or a connection
 	// is attempted, so no database URL is needed here.
-	t.Setenv("SETU_DATABASE_URL", "")
+	t.Setenv("SETU_MIGRATION_DATABASE_URL", "")
 
 	cases := []struct {
 		name string
@@ -69,19 +69,20 @@ func TestRunArgumentErrors(t *testing.T) {
 	}
 }
 
-func TestRunRequiresDatabaseURL(t *testing.T) {
-	t.Setenv("SETU_DATABASE_URL", "")
+func TestRunRequiresMigrationDatabaseURL(t *testing.T) {
+	t.Setenv("SETU_DATABASE_URL", "postgres://setu:local-secret@localhost:5432/setu?sslmode=disable")
+	t.Setenv("SETU_MIGRATION_DATABASE_URL", "")
 
 	var stdout, stderr bytes.Buffer
 	err := run([]string{"version"}, &stdout, &stderr)
-	if err == nil || !strings.Contains(err.Error(), "SETU_DATABASE_URL") {
-		t.Fatalf("run() error = %v, want mention of SETU_DATABASE_URL", err)
+	if err == nil || !strings.Contains(err.Error(), "SETU_MIGRATION_DATABASE_URL") {
+		t.Fatalf("run() error = %v, want mention of SETU_MIGRATION_DATABASE_URL", err)
 	}
 }
 
 func TestRunRedactsDatabasePassword(t *testing.T) {
 	const secret = "s3cr3t-password"
-	t.Setenv("SETU_DATABASE_URL", "postgres://setu:"+secret+"@localhost:notaport/setu")
+	t.Setenv("SETU_MIGRATION_DATABASE_URL", "postgres://setu:"+secret+"@localhost:notaport/setu")
 
 	var stdout, stderr bytes.Buffer
 	err := run([]string{"version"}, &stdout, &stderr)

@@ -105,6 +105,8 @@ func organisationError(w http.ResponseWriter, r *http.Request, s *Server, operat
 		s.writeJSON(w, r, http.StatusConflict, errorResponse{Error: "organisation must have at least one active owner"})
 	case errors.Is(err, organisation.ErrInvitationDeliveryUnavailable):
 		s.writeJSON(w, r, http.StatusServiceUnavailable, errorResponse{Error: "email delivery unavailable"})
+	case errors.Is(err, organisation.ErrOutboxCapExceeded):
+		s.writeJSON(w, r, http.StatusTooManyRequests, errorResponse{Error: "too many pending invitations"})
 	default:
 		s.handleInternalError(w, r, operation, err)
 	}

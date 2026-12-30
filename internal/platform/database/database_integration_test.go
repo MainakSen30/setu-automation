@@ -89,7 +89,15 @@ func resetTestSchema(rawURL string) error {
 	defer pool.Close()
 
 	if _, err := pool.Exec(ctx, `
+		DROP TRIGGER IF EXISTS invitation_outbox_cap_check ON public.invitation_outbox;
+		DROP TRIGGER IF EXISTS invitation_outbox_transition_check ON public.invitation_outbox;
+		DROP TRIGGER IF EXISTS invitation_outbox_cancel_check ON public.organisation_invitations;
+	`); err != nil {
+		return err
+	}
+	if _, err := pool.Exec(ctx, `
 		DROP TABLE IF EXISTS
+			invitation_outbox,
 			setu_rollback_canary,
 			setu_migration_probe,
 			setu_tenant_probe,
@@ -111,7 +119,20 @@ func resetTestSchema(rawURL string) error {
 		DROP FUNCTION IF EXISTS public.setu_suspend_membership(uuid);
 		DROP FUNCTION IF EXISTS public.setu_update_membership_role(uuid, text);
 		DROP FUNCTION IF EXISTS public.setu_revoke_invitation(uuid);
+		DROP FUNCTION IF EXISTS public.setu_reserve_invitation(text, text, bytea, integer, uuid, uuid, text);
+		DROP FUNCTION IF EXISTS public.setu_insert_invitation_outbox(uuid, uuid, text, bytea);
 		DROP FUNCTION IF EXISTS public.setu_create_invitation(text, text, bytea, integer);
+		DROP FUNCTION IF EXISTS public.setu_check_invitation_outbox_transition();
+		DROP FUNCTION IF EXISTS public.setu_enforce_invitation_outbox_cap();
+		DROP FUNCTION IF EXISTS public.setu_cancel_invitation_outbox(uuid, text);
+		DROP FUNCTION IF EXISTS public.setu_cancel_outbox_on_invitation_close();
+		DROP FUNCTION IF EXISTS public.setu_claim_invitation_outbox(integer, integer, text);
+		DROP FUNCTION IF EXISTS public.setu_worker_validate_delivery(uuid, uuid);
+		DROP FUNCTION IF EXISTS public.setu_complete_invitation_outbox(uuid, uuid, text);
+		DROP FUNCTION IF EXISTS public.setu_fail_invitation_outbox(uuid, uuid, text, boolean, integer);
+		DROP FUNCTION IF EXISTS public.setu_release_invitation_outbox(uuid, uuid);
+		DROP FUNCTION IF EXISTS public.setu_expire_invitation_outbox();
+		DROP FUNCTION IF EXISTS public.setu_purge_invitation_outbox(integer);
 		DROP FUNCTION IF EXISTS public.setu_list_organisation_members();
 		DROP FUNCTION IF EXISTS public.setu_current_organisation_role(uuid);
 		DROP FUNCTION IF EXISTS public.setu_create_organisation(text, text);
@@ -224,11 +245,16 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 
 	if err := m.Up(); !errors.Is(err, migrate.ErrNoChange) {
 		t.Errorf("second Up() error = %v, want migrate.ErrNoChange", err)
 	}
+
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) to 000006 error = %v", err)
+	}
+	assertMigrationVersion(t, m, 6, false)
 
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("Steps(-1) to 000005 error = %v", err)
@@ -256,7 +282,7 @@ func TestMigratorBaselineIntegration(t *testing.T) {
 	assertMigrationVersion(t, m, 1, false)
 
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("sixth Steps(-1) error = %v", err)
+		t.Fatalf("seventh Steps(-1) error = %v", err)
 	}
 	v, dirty, err := m.Version()
 	if !errors.Is(err, migrate.ErrNilVersion) {

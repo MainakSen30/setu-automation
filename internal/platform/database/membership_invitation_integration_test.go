@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -72,12 +73,46 @@ func (s *captureInvitationSender) last(t *testing.T) organisation.InvitationEmai
 	return s.messages[len(s.messages)-1]
 }
 
-func newInvitationTestService(t *testing.T, pool *pgxpool.Pool, sender organisation.InvitationSender, ttl time.Duration) *organisation.Service {
+func testOutboxKeyring(t *testing.T) *organisation.Keyring {
 	t.Helper()
-	opts := []organisation.Option{}
-	if sender != nil {
-		opts = append(opts, organisation.WithInvitationSender(sender))
+	key := bytes.Repeat([]byte{0x5a}, 32)
+	keyring, err := organisation.NewKeyring("k1", map[string][]byte{"k1": key})
+	if err != nil {
+		t.Fatalf("NewKeyring: %v", err)
 	}
+	return keyring
+}
+
+// invitationTestService wraps the real organisation service and drains the
+// committed outbox through the real OutboxWorker (using the dedicated worker
+// role) after each CreateInvitation, so existing invitation tests observe
+// delivered messages without changing their synchronous assertions.
+type invitationTestService struct {
+	*organisation.Service
+	worker *organisation.OutboxWorker
+}
+
+func (s *invitationTestService) CreateInvitation(ctx context.Context, orgCtx organisation.Context, input organisation.CreateInvitationInput) (organisation.Invitation, error) {
+	inv, err := s.Service.CreateInvitation(ctx, orgCtx, input)
+	if err != nil {
+		return inv, err
+	}
+	for i := 0; i < 200; i++ {
+		n, err := s.worker.ProcessBatch(ctx)
+		if err != nil {
+			return inv, fmt.Errorf("drain invitation outbox: %w", err)
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return inv, nil
+}
+
+func newInvitationTestService(t *testing.T, pool *pgxpool.Pool, sender organisation.InvitationSender, ttl time.Duration) *invitationTestService {
+	t.Helper()
+	keyring := testOutboxKeyring(t)
+	opts := []organisation.Option{organisation.WithOutboxKeyring(keyring)}
 	if ttl > 0 {
 		opts = append(opts, organisation.WithInvitationTTL(ttl))
 	}
@@ -85,16 +120,35 @@ func newInvitationTestService(t *testing.T, pool *pgxpool.Pool, sender organisat
 	if err != nil {
 		t.Fatalf("organisation.NewService() error = %v", err)
 	}
-	return svc
+
+	workerURL := strings.TrimSpace(os.Getenv("SETU_TEST_WORKER_DATABASE_URL"))
+	if workerURL == "" {
+		t.Fatal("SETU_TEST_WORKER_DATABASE_URL is required")
+	}
+	workerPool, err := New(context.Background(), RuntimeTestConfig(workerURL))
+	if err != nil {
+		t.Fatalf("connect worker pool: %v", err)
+	}
+	t.Cleanup(workerPool.Close)
+	worker, err := organisation.NewOutboxWorker(workerPool, keyring, sender, organisation.WorkerConfig{
+		PollInterval: time.Second,
+		IdleInterval: 5 * time.Second,
+		LeaseSeconds: 60,
+		BatchSize:    100,
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewOutboxWorker: %v", err)
+	}
+	return &invitationTestService{Service: svc, worker: worker}
 }
 
-func mustResolveOrgContext(t *testing.T, ctx context.Context, svc *organisation.Service, userID, orgID string) organisation.Context {
+func mustResolveOrgContext(t *testing.T, ctx context.Context, svc *invitationTestService, userID, orgID string) organisation.Context {
 	t.Helper()
-	orgCtx, err := svc.ResolveContext(ctx, userID, orgID)
+	resolved, err := svc.ResolveContext(ctx, userID, orgID)
 	if err != nil {
-		t.Fatalf("ResolveContext(%s, %s) error = %v", userID, orgID, err)
+		t.Fatalf("ResolveContext(%s, %s): %v", userID, orgID, err)
 	}
-	return orgCtx
+	return resolved
 }
 
 func insertUserWithStatus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, email, displayName, status string, verified bool) string {
@@ -140,23 +194,28 @@ func TestInvitationLifecycleIntegration(t *testing.T) {
 	orgID, _ := CreateOrgWithOwner(t, ctx, admin, "Acme Invitations", "acme-invitations", owner)
 	orgCtx := mustResolveOrgContext(t, ctx, newInvitationTestService(t, runtime, &captureInvitationSender{}, time.Hour), owner, orgID)
 
-	// No delivery mechanism configured: creation fails closed and stores nothing.
-	unavailable := newInvitationTestService(t, runtime, nil, time.Hour)
-	if _, err := unavailable.CreateInvitation(ctx, orgCtx, organisation.CreateInvitationInput{Email: "nobody@example.com", Role: "member"}); !errors.Is(err, organisation.ErrInvitationDeliveryUnavailable) {
-		t.Fatalf("CreateInvitation without sender error = %v, want ErrInvitationDeliveryUnavailable", err)
-	}
-	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE organisation_id = $1", orgID); got != 0 {
-		t.Fatalf("invitations after unavailable delivery = %d, want 0", got)
-	}
-
-	// Delivery failure rolls back creation so retries cannot duplicate invitations.
+	// A failing or unavailable delivery sender never blocks transactional
+	// enqueue: the invitation and encrypted outbox row commit, and the worker
+	// records the delivery failure for retry.
 	failingSender := &captureInvitationSender{fail: errors.New("smtp down")}
 	failing := newInvitationTestService(t, runtime, failingSender, time.Hour)
-	if _, err := failing.CreateInvitation(ctx, orgCtx, organisation.CreateInvitationInput{Email: "nobody@example.com", Role: "member"}); !errors.Is(err, organisation.ErrInvitationDeliveryUnavailable) {
-		t.Fatalf("CreateInvitation with failing sender error = %v, want ErrInvitationDeliveryUnavailable", err)
+	if _, err := failing.CreateInvitation(ctx, orgCtx, organisation.CreateInvitationInput{Email: "nobody@example.com", Role: "member"}); err != nil {
+		t.Fatalf("CreateInvitation with failing sender error = %v, want nil", err)
 	}
-	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE organisation_id = $1", orgID); got != 0 {
-		t.Fatalf("invitations after failed delivery = %d, want 0", got)
+	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE organisation_id = $1 AND email = 'nobody@example.com'", orgID); got != 1 {
+		t.Fatalf("invitations after failed worker delivery = %d, want 1", got)
+	}
+	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM invitation_outbox WHERE status = 'retryable_failed' AND last_error_class = 'transient'"); got != 1 {
+		t.Fatalf("outbox rows retryable_failed after sender failure = %d, want 1", got)
+	}
+	if got := failingSender.count(); got != 0 {
+		t.Fatalf("captured messages from failing sender = %d, want 0", got)
+	}
+	if _, err := admin.Exec(ctx, "DELETE FROM invitation_outbox WHERE status = 'retryable_failed'"); err != nil {
+		t.Fatalf("clean up failed-delivery outbox fixture: %v", err)
+	}
+	if _, err := admin.Exec(ctx, "DELETE FROM organisation_invitations WHERE organisation_id = $1 AND email = 'nobody@example.com'", orgID); err != nil {
+		t.Fatalf("clean up failed-delivery invitation fixture: %v", err)
 	}
 
 	sender := &captureInvitationSender{}
@@ -878,7 +937,18 @@ func TestInvitationTenantSecurityIntegration(t *testing.T) {
 	RequirePgError(t, err, "42501", "")
 
 	// SECURITY DEFINER functions require context and enforce caller role.
-	_, err = runtime.Exec(ctx, "SELECT public.setu_create_invitation('x@example.com', 'member', $1, 3600)", hash[:])
+	invitationID, err := organisation.NewUUID()
+	if err != nil {
+		t.Fatalf("NewUUID: %v", err)
+	}
+	outboxID, err := organisation.NewUUID()
+	if err != nil {
+		t.Fatalf("NewUUID: %v", err)
+	}
+	_, err = runtime.Exec(ctx,
+		"SELECT public.setu_reserve_invitation('x@example.com', 'member', $1, 3600, $2, $3, 'k1')",
+		hash[:], invitationID, outboxID,
+	)
 	RequirePgError(t, err, "42501", "")
 	tx, err := runtime.Begin(ctx)
 	if err != nil {
@@ -1340,11 +1410,14 @@ func TestMembershipInvitationHTTPFlowIntegration(t *testing.T) {
 	}
 	rec = httptest.NewRecorder()
 	unavailableHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusServiceUnavailable || strings.TrimSpace(rec.Body.String()) != `{"error":"email delivery unavailable"}` {
-		t.Errorf("unavailable delivery HTTP = %d %s, want 503", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusCreated {
+		t.Errorf("unavailable delivery HTTP = %d %s, want 201 with durable outbox", rec.Code, rec.Body.String())
 	}
-	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE organisation_id = $1 AND email = 'no-delivery@example.com'", orgID); got != 0 {
-		t.Errorf("invitations after unavailable delivery HTTP = %d, want 0", got)
+	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE organisation_id = $1 AND email = 'no-delivery@example.com'", orgID); got != 1 {
+		t.Errorf("invitations after unavailable delivery HTTP = %d, want 1", got)
+	}
+	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM invitation_outbox WHERE status = 'retryable_failed' AND last_error_class = 'transient'"); got != 1 {
+		t.Errorf("outbox rows retryable_failed after unavailable delivery = %d, want 1", got)
 	}
 
 	// Secrets, tokens and hashes never appear in application logs.

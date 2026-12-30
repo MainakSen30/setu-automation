@@ -18,6 +18,7 @@ import (
 const (
 	envDatabaseURL          = "SETU_DATABASE_URL"
 	envMigrationDatabaseURL = "SETU_MIGRATION_DATABASE_URL"
+	envWorkerDatabaseURL    = "SETU_WORKER_DATABASE_URL"
 	envDatabaseMaxConns     = "SETU_DATABASE_MAX_CONNS"
 	envDatabaseMinConns     = "SETU_DATABASE_MIN_CONNS"
 	envDatabaseMaxConnLife  = "SETU_DATABASE_MAX_CONN_LIFETIME"
@@ -39,6 +40,9 @@ type Config struct {
 	// MaxConnLifetime is the maximum amount of time a connection may be reused.
 	MaxConnLifetime time.Duration
 }
+
+// EnvWorkerDatabaseURL names the dedicated worker connection environment variable.
+const EnvWorkerDatabaseURL = envWorkerDatabaseURL
 
 // LoadConfig reads runtime API database configuration from the environment.
 // The runtime connection is never borrowed from the migration configuration.
@@ -194,4 +198,27 @@ func redact(s string, rawURLs ...string) string {
 		}
 	}
 	return s
+}
+
+// LoadWorkerConfig reads the dedicated setu_worker connection from
+// SETU_WORKER_DATABASE_URL. It never falls back to the API runtime URL.
+func LoadWorkerConfig() (Config, error) {
+	rawURL := strings.TrimSpace(os.Getenv(envWorkerDatabaseURL))
+	if rawURL == "" {
+		return Config{}, fmt.Errorf("%s is required", envWorkerDatabaseURL)
+	}
+	cfg := Config{
+		URL:             rawURL,
+		MaxConns:        defaultMaxConns,
+		MinConns:        defaultMinConns,
+		MaxConnLifetime: defaultMaxConnLifetime,
+	}
+	if err := validateURL(rawURL); err != nil {
+		return Config{}, fmt.Errorf("%s: %w", envWorkerDatabaseURL, err)
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User == nil || u.User.Username() != "setu_worker" {
+		return Config{}, fmt.Errorf("%s must authenticate as setu_worker", envWorkerDatabaseURL)
+	}
+	return cfg, nil
 }

@@ -43,7 +43,7 @@ func migratedTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
 		closeMigrator(t, m)
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 	closeMigrator(t, m)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -183,7 +183,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -196,6 +196,13 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
+	assert000007Schema(t, ctx, pool)
+
+	// Rolling back 000007 restores the 000006 definitions in place.
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) to 000006 error = %v", err)
+	}
+	assertMigrationVersion(t, m, 6, false)
 	assert000005Schema(t, ctx, pool)
 
 	// Rolling back 000006 restores the 000005 function definitions in place
@@ -258,15 +265,15 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("second Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
 	assert000005Schema(t, ctx, pool)
 
 	// Full rollback to no version and reapply from scratch also succeeds.
-	if err := m.Steps(-6); err != nil {
-		t.Fatalf("Steps(-6) error = %v", err)
+	if err := m.Steps(-7); err != nil {
+		t.Fatalf("Steps(-7) error = %v", err)
 	}
 	if v, dirty, err := m.Version(); !errors.Is(err, migrate.ErrNilVersion) {
 		t.Errorf("Version() after full down = (%d, %v, %v), want migrate.ErrNilVersion", v, dirty, err)
@@ -279,7 +286,7 @@ func TestMigrations000002And000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("third Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 	assert000002Schema(t, ctx, pool)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
@@ -305,7 +312,7 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -316,10 +323,10 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	defer pool.Close()
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
-	assert000005Schema(t, ctx, pool)
+	assert000007Schema(t, ctx, pool)
 
-	if err := m.Steps(-3); err != nil {
-		t.Fatalf("Steps(-3) to 000003 error = %v", err)
+	if err := m.Steps(-4); err != nil {
+		t.Fatalf("Steps(-4) to 000003 error = %v", err)
 	}
 	assertMigrationVersion(t, m, 3, false)
 	assert000005ObjectsAbsent(t, ctx, pool)
@@ -343,10 +350,10 @@ func TestMigration000003SchemaIntegration(t *testing.T) {
 	if err := m.Up(); err != nil {
 		t.Fatalf("reapply Up() error = %v", err)
 	}
-	assertMigrationVersion(t, m, 6, false)
+	assertMigrationVersion(t, m, 7, false)
 	assert000003Schema(t, ctx, pool)
 	assert000004Schema(t, ctx, pool)
-	assert000005Schema(t, ctx, pool)
+	assert000007Schema(t, ctx, pool)
 }
 
 func assert000002Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
@@ -1847,10 +1854,23 @@ func assert000005Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		t.Errorf("organisation_invitations constraints = %d, want 6", constraintCount)
 	}
 
-	for _, signature := range []string{
+	var schemaVersion int
+	if err := pool.QueryRow(ctx, "SELECT max(version) FROM schema_migrations").Scan(&schemaVersion); err != nil {
+		t.Fatalf("read schema version: %v", err)
+	}
+	createSignatures := []string{"public.setu_create_invitation(text, text, bytea, integer)"}
+	if schemaVersion >= 7 {
+		createSignatures = []string{
+			"public.setu_reserve_invitation(text, text, bytea, integer, uuid, uuid, text)",
+			"public.setu_insert_invitation_outbox(uuid, uuid, text, bytea)",
+		}
+	}
+	signatures := []string{
 		"public.setu_current_organisation_role(uuid)",
 		"public.setu_list_organisation_members()",
-		"public.setu_create_invitation(text, text, bytea, integer)",
+	}
+	signatures = append(signatures, createSignatures...)
+	signatures = append(signatures,
 		"public.setu_revoke_invitation(uuid)",
 		"public.setu_update_membership_role(uuid, text)",
 		"public.setu_suspend_membership(uuid)",
@@ -1858,7 +1878,8 @@ func assert000005Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 		"public.setu_remove_membership(uuid)",
 		"public.setu_transfer_ownership(uuid)",
 		"public.setu_accept_invitation(bytea)",
-	} {
+	)
+	for _, signature := range signatures {
 		var (
 			definer   bool
 			configOK  bool
@@ -1909,6 +1930,8 @@ func assert000005ObjectsAbsent(t *testing.T, ctx context.Context, pool *pgxpool.
 		"public.setu_current_organisation_role(uuid)",
 		"public.setu_list_organisation_members()",
 		"public.setu_create_invitation(text, text, bytea, integer)",
+		"public.setu_reserve_invitation(text, text, bytea, integer, uuid, uuid, text)",
+		"public.setu_insert_invitation_outbox(uuid, uuid, text, bytea)",
 		"public.setu_revoke_invitation(uuid)",
 		"public.setu_update_membership_role(uuid, text)",
 		"public.setu_suspend_membership(uuid)",
@@ -2037,6 +2060,55 @@ func assert000004ObjectsAbsent(t *testing.T, ctx context.Context, pool *pgxpool.
 		}
 		if canSelect {
 			t.Error("runtime role still has SELECT on organisations after rolling back 000004")
+		}
+	}
+}
+
+// assert000007Schema verifies the durable invitation outbox schema introduced
+// by migration 000007, including its definer-only ACL boundary.
+func assert000007Schema(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+
+	var outboxExists, uniqueAnchor bool
+	if err := pool.QueryRow(ctx, "SELECT to_regclass('public.invitation_outbox') IS NOT NULL").Scan(&outboxExists); err != nil {
+		t.Fatalf("check invitation_outbox: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_catalog.pg_constraint
+			WHERE connamespace = 'public'::regnamespace
+			  AND conname = 'organisation_invitations_organisation_id_id_key'
+		)
+	`).Scan(&uniqueAnchor); err != nil {
+		t.Fatalf("check composite unique anchor: %v", err)
+	}
+	if !outboxExists || !uniqueAnchor {
+		t.Errorf("000007 objects missing: outbox=%v uniqueAnchor=%v", outboxExists, uniqueAnchor)
+	}
+
+	for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} {
+		for _, role := range []string{"setu_runtime", "setu_worker"} {
+			var ok bool
+			if err := pool.QueryRow(ctx,
+				"SELECT pg_catalog.has_table_privilege($1, 'public.invitation_outbox', $2)", role, priv,
+			).Scan(&ok); err != nil {
+				t.Fatalf("check %s privilege on outbox: %v", role, err)
+			}
+			if ok {
+				t.Errorf("%s must not have %s on public.invitation_outbox", role, priv)
+			}
+		}
+	}
+	for _, old := range []string{
+		"public.setu_create_invitation(text, text, bytea, integer)",
+		"public.setu_create_invitation(text, text, bytea, integer, uuid, uuid, timestamptz, timestamptz, text, bytea)",
+	} {
+		var exists bool
+		if err := pool.QueryRow(ctx, "SELECT to_regprocedure($1) IS NOT NULL", old).Scan(&exists); err != nil {
+			t.Fatalf("check old signature %s: %v", old, err)
+		}
+		if exists {
+			t.Errorf("synchronous signature %s still callable", old)
 		}
 	}
 }

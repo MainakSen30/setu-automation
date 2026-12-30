@@ -3,6 +3,7 @@
 package database_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -182,11 +183,29 @@ func invTsHash(token string) []byte {
 func invTsCallCreate(ctx context.Context, tx pgx.Tx, email, role string, hash []byte, ttlSeconds int) (string, time.Time, time.Time, error) {
 	var id string
 	var expiresAt, createdAt time.Time
-	err := tx.QueryRow(ctx, `
+	invitationID, err := organisation.NewUUID()
+	if err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	outboxID, err := organisation.NewUUID()
+	if err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	payload := bytes.Repeat([]byte{0x42}, organisation.EncryptedTokenBytes)
+	err = tx.QueryRow(ctx, `
 		SELECT invitation_id::text, invitation_expires_at, invitation_created_at
-		FROM public.setu_create_invitation($1, $2, $3, $4)
-	`, email, role, hash, ttlSeconds).Scan(&id, &expiresAt, &createdAt)
-	return id, expiresAt, createdAt, err
+		FROM public.setu_reserve_invitation($1, $2, $3, $4, $5, $6, 'k1')
+	`, email, role, hash, ttlSeconds, invitationID, outboxID).Scan(&id, &expiresAt, &createdAt)
+	if err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	if _, err := tx.Exec(ctx,
+		"SELECT public.setu_insert_invitation_outbox($1, $2, 'k1', $3)",
+		outboxID, invitationID, payload,
+	); err != nil {
+		return "", time.Time{}, time.Time{}, err
+	}
+	return id, expiresAt, createdAt, nil
 }
 
 func TestInvitationTimestampCreateConcurrencyIntegration(t *testing.T) {
@@ -262,8 +281,8 @@ func TestInvitationTimestampCreateConcurrencyIntegration(t *testing.T) {
 		tag           string
 		holderCommits bool
 	}{
-		{name: "unique-index lock contention released by holder commit", tag: "commit", holderCommits: true},
-		{name: "unique-index lock contention released by holder rollback", tag: "rollback", holderCommits: false},
+		{name: "organisation-row lock contention released by holder commit", tag: "commit", holderCommits: true},
+		{name: "organisation-row lock contention released by holder rollback", tag: "rollback", holderCommits: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			email := "ts-uniq-" + tc.tag + "@example.com"
@@ -320,7 +339,7 @@ func TestInvitationTimestampCreateConcurrencyIntegration(t *testing.T) {
 
 			// Explicit lock-wait barrier: worker's INSERT is blocked on holder's
 			// uncommitted partial unique index entry before holder resolves it.
-			invTsWaitForLockWaiters(t, admin, holderPID, 1, "concurrent insert blocked on partial unique index")
+			invTsWaitForLockWaiters(t, admin, holderPID, 1, "concurrent reservation blocked on organisation row lock")
 
 			if tc.holderCommits {
 				if err := holder.tx.Commit(ctx); err != nil {
@@ -340,15 +359,14 @@ func TestInvitationTimestampCreateConcurrencyIntegration(t *testing.T) {
 			}
 
 			if tc.holderCommits {
-				var pgErr *pgconn.PgError
-				if !errors.As(out.err, &pgErr) || pgErr.Code != "23505" || pgErr.ConstraintName != "organisation_invitations_one_pending_per_email_idx" {
-					t.Fatalf("worker create error = %v, want 23505 on organisation_invitations_one_pending_per_email_idx", out.err)
+				if out.err != nil {
+					t.Fatalf("worker reissue error after holder commit = %v, want nil", out.err)
 				}
 				if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE organisation_id = $1 AND email = $2 AND accepted_at IS NULL AND revoked_at IS NULL", orgID, email); got != 1 {
 					t.Errorf("pending rows after holder commit = %d, want 1", got)
 				}
-				if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL", holderID); got != 1 {
-					t.Errorf("holder invitation %s not pending after commit", holderID)
+				if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE id = $1 AND accepted_at IS NULL AND revoked_at IS NULL", holderID); got != 0 {
+					t.Errorf("holder invitation %s not revoked after reissue", holderID)
 				}
 			} else {
 				if out.err != nil {
@@ -843,6 +861,21 @@ func TestInvitationMigration000006ContractIntegration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
+	// Exercise the 000006 contract in isolation by stepping back from 000007.
+	contractMigrator, err := NewMigrator(RuntimeTestConfig(os.Getenv("SETU_TEST_DATABASE_URL")), filepath.Join("..", "..", "..", "migrations"))
+	if err != nil {
+		t.Fatalf("NewMigrator: %v", err)
+	}
+	t.Cleanup(func() { _, _ = contractMigrator.Close() })
+	if err := contractMigrator.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) 000007 down: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := contractMigrator.Up(); err != nil {
+			t.Errorf("restore migration 000007: %v", err)
+		}
+	})
+
 	functions := []string{
 		"public.setu_create_invitation(text, text, bytea, integer)",
 		"public.setu_revoke_invitation(uuid)",
@@ -905,9 +938,8 @@ func TestInvitationMigration000006ContractIntegration(t *testing.T) {
 			t.Errorf("version 6 function %s must use clock_timestamp() and not now()", sig)
 		}
 	}
-	if err := VerifyRuntimeRole(ctx, runtime); err != nil {
-		t.Errorf("VerifyRuntimeRole after 000006 = %v", err)
-	}
+	// Note: VerifyRuntimeRole additionally asserts zero privileges on the
+	// 000007 outbox table and is exercised at version 7 in role tests.
 
 	// Schema constraints, defaults, RLS and runtime table privileges untouched.
 	var checkCount int
@@ -955,20 +987,15 @@ func TestInvitationMigration000006ContractIntegration(t *testing.T) {
 	ctxA := mustResolveOrgContext(t, ctx, svc, ownerA, orgA)
 	ctxB := mustResolveOrgContext(t, ctx, svc, ownerB, orgB)
 
-	invA, err := svc.CreateInvitation(ctx, ctxA, organisation.CreateInvitationInput{Email: "shared@example.com", Role: "member"})
-	if err != nil {
-		t.Fatalf("org A CreateInvitation: %v", err)
-	}
-	if err := svc.RevokeInvitation(ctx, ctxB, invA.ID); !errors.Is(err, organisation.ErrInvitationNotFound) {
+	invAID := invTsCreateV6(t, ctx, runtime, ctxA, "shared@example.com", "member")
+	if err := svc.RevokeInvitation(ctx, ctxB, invAID); !errors.Is(err, organisation.ErrInvitationNotFound) {
 		t.Errorf("cross-org RevokeInvitation error = %v, want ErrInvitationNotFound", err)
 	}
-	if _, err := svc.CreateInvitation(ctx, ctxB, organisation.CreateInvitationInput{Email: "shared@example.com", Role: "member"}); err != nil {
-		t.Fatalf("org B CreateInvitation: %v", err)
-	}
-	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE id = $1 AND revoked_at IS NULL AND accepted_at IS NULL", invA.ID); got != 1 {
+	invTsCreateV6(t, ctx, runtime, ctxB, "shared@example.com", "member")
+	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE id = $1 AND revoked_at IS NULL AND accepted_at IS NULL", invAID); got != 1 {
 		t.Errorf("org A invitation revoked by org B create (pending matches %d)", got)
 	}
-	_, err = runtime.Exec(ctx, "UPDATE organisation_invitations SET revoked_at = now() WHERE id = $1", invA.ID)
+	_, err = runtime.Exec(ctx, "UPDATE organisation_invitations SET revoked_at = now() WHERE id = $1", invAID)
 	RequirePgError(t, err, "42501", "")
 	invTsAssertOrgInvariants(t, ctx, admin, orgA)
 	invTsAssertOrgInvariants(t, ctx, admin, orgB)
@@ -999,12 +1026,12 @@ func TestInvitationMigration000006ContractIntegration(t *testing.T) {
 		}
 	}
 	assertFunctionAttributes("version 5 after down")
-	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE id = $1 AND revoked_at IS NULL", invA.ID); got != 1 {
+	if got := CountRows(t, ctx, admin, "SELECT count(*) FROM organisation_invitations WHERE id = $1 AND revoked_at IS NULL", invAID); got != 1 {
 		t.Errorf("invitation row lost during 000006 rollback (count=%d)", got)
 	}
 
-	if err := m.Up(); err != nil {
-		t.Fatalf("m.Up() reapply 000006: %v", err)
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("m.Steps(1) reapply 000006: %v", err)
 	}
 	assertVersion(6)
 	afterDefs := functionDefs()
@@ -1014,4 +1041,22 @@ func TestInvitationMigration000006ContractIntegration(t *testing.T) {
 		}
 	}
 	assertFunctionAttributes("version 6 after reapply")
+}
+
+// invTsCreateV6 calls the 4-argument 000006 setu_create_invitation directly so
+// the 000006 contract can be exercised after stepping back from 000007.
+func invTsCreateV6(t *testing.T, ctx context.Context, pool *pgxpool.Pool, orgCtx organisation.Context, email, role string) string {
+	t.Helper()
+	hash := sha256.Sum256([]byte(fmt.Sprintf("v6-%s-%d", email, time.Now().UnixNano())))
+	var id string
+	err := WithOrganisationContext(ctx, pool, orgCtx.UserID, orgCtx.Organisation.ID, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx,
+			"SELECT invitation_id::text FROM public.setu_create_invitation($1, $2, $3, 3600)",
+			email, role, hash[:],
+		).Scan(&id)
+	})
+	if err != nil {
+		t.Fatalf("000006 setu_create_invitation(%s, %s): %v", email, role, err)
+	}
+	return id
 }

@@ -121,11 +121,26 @@ func VerifyRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 	}
 
+	// The API runtime must have zero direct privileges on the outbox table.
+	for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} {
+		var ok bool
+		if err := pool.QueryRow(ctx,
+			"SELECT pg_catalog.has_table_privilege(current_user, 'public.invitation_outbox', $1)",
+			priv,
+		).Scan(&ok); err != nil {
+			return fmt.Errorf("check runtime privilege on invitation_outbox: %w", err)
+		}
+		if ok {
+			return fmt.Errorf("runtime database role %q must not have %s on public.invitation_outbox", roleName, priv)
+		}
+	}
+
 	for _, signature := range []string{
 		"public.setu_create_organisation(text, text)",
 		"public.setu_current_organisation_role(uuid)",
 		"public.setu_list_organisation_members()",
-		"public.setu_create_invitation(text, text, bytea, integer)",
+		"public.setu_reserve_invitation(text, text, bytea, integer, uuid, uuid, text)",
+		"public.setu_insert_invitation_outbox(uuid, uuid, text, bytea)",
 		"public.setu_revoke_invitation(uuid)",
 		"public.setu_update_membership_role(uuid, text)",
 		"public.setu_suspend_membership(uuid)",
@@ -145,5 +160,145 @@ func VerifyRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 	}
 
+	return nil
+}
+
+// VerifyWorkerRole fails clearly when the configured worker connection is not
+// a dedicated, restricted role with zero direct table privileges and EXECUTE
+// only on the five narrow worker definer functions.
+func VerifyWorkerRole(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return errors.New("database pool is required")
+	}
+
+	var (
+		roleName      string
+		isSuper       bool
+		isCreateDB    bool
+		isCreateRole  bool
+		isInherit     bool
+		isReplication bool
+		bypassRLS     bool
+		ownsPublic    bool
+	)
+	if err := pool.QueryRow(ctx, `
+		SELECT current_user::text,
+		       r.rolsuper,
+		       r.rolcreatedb,
+		       r.rolcreaterole,
+		       r.rolinherit,
+		       r.rolreplication,
+		       r.rolbypassrls,
+		       EXISTS (
+		           SELECT 1
+		           FROM pg_catalog.pg_class c
+		           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		           JOIN pg_catalog.pg_roles owner ON owner.oid = c.relowner
+		           WHERE n.nspname = 'public'
+		             AND c.relkind IN ('r', 'p')
+		             AND owner.rolname = current_user
+		       )
+		FROM pg_catalog.pg_roles r
+		WHERE r.rolname = current_user
+	`).Scan(&roleName, &isSuper, &isCreateDB, &isCreateRole, &isInherit, &isReplication, &bypassRLS, &ownsPublic); err != nil {
+		return fmt.Errorf("read worker role attributes: %w", err)
+	}
+	if roleName != "setu_worker" {
+		return fmt.Errorf("worker database role must be setu_worker, got %q", roleName)
+	}
+	if isSuper || isCreateDB || isCreateRole || isInherit || isReplication || bypassRLS {
+		return fmt.Errorf("worker database role %q has forbidden attributes", roleName)
+	}
+	if ownsPublic {
+		return fmt.Errorf("worker database role %q must not own tables in schema public", roleName)
+	}
+	for _, other := range []string{"setu_migration", "setu_runtime"} {
+		var member bool
+		if err := pool.QueryRow(ctx,
+			"SELECT pg_catalog.pg_has_role(current_user, $1, 'MEMBER')", other,
+		).Scan(&member); err != nil {
+			return fmt.Errorf("check worker role membership: %w", err)
+		}
+		if member {
+			return fmt.Errorf("worker database role %q must not be a member of %q", roleName, other)
+		}
+	}
+
+	for _, table := range []string{
+		"public.organisations", "public.organisation_memberships",
+		"public.organisation_invitations", "public.invitation_outbox",
+		"public.users", "public.user_sessions", "public.email_verification_tokens",
+		"public.schema_migrations",
+	} {
+		for _, priv := range []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"} {
+			var ok bool
+			if err := pool.QueryRow(ctx,
+				"SELECT pg_catalog.has_table_privilege(current_user, $1, $2)", table, priv,
+			).Scan(&ok); err != nil {
+				return fmt.Errorf("check worker privilege on %s: %w", table, err)
+			}
+			if ok {
+				return fmt.Errorf("worker database role %q must not have %s on %s", roleName, priv, table)
+			}
+		}
+	}
+
+	wantExec := map[string]bool{
+		"public.setu_claim_invitation_outbox(integer, integer, text)":            true,
+		"public.setu_worker_validate_delivery(uuid, uuid)":                       true,
+		"public.setu_complete_invitation_outbox(uuid, uuid, text)":               true,
+		"public.setu_fail_invitation_outbox(uuid, uuid, text, boolean, integer)": true,
+		"public.setu_release_invitation_outbox(uuid, uuid)":                      true,
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT n.nspname || '.' || p.proname || '(' ||
+               COALESCE((
+                   SELECT pg_catalog.string_agg(pg_catalog.format_type(arg.oid, NULL), ', ' ORDER BY arg.ord)
+                   FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY AS arg(oid, ord)
+               ), '') || ')',
+		       p.prosecdef,
+		       COALESCE(p.proconfig @> ARRAY['search_path=""'], false),
+		       EXISTS (
+		           SELECT 1 FROM pg_catalog.aclexplode(
+		               COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+		           ) AS a
+		           WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+		       )
+		FROM pg_catalog.pg_proc AS p
+		JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'public'
+		  AND pg_catalog.has_function_privilege(current_user, p.oid, 'EXECUTE')
+	`)
+	if err != nil {
+		return fmt.Errorf("read worker function privileges: %w", err)
+	}
+	seen := make(map[string]bool, len(wantExec))
+	for rows.Next() {
+		var signature string
+		var definer, emptySearchPath, publicExec bool
+		if err := rows.Scan(&signature, &definer, &emptySearchPath, &publicExec); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan worker function privilege: %w", err)
+		}
+		if !wantExec[signature] {
+			rows.Close()
+			return fmt.Errorf("worker database role %q has unexpected EXECUTE on %s", roleName, signature)
+		}
+		if !definer || !emptySearchPath || publicExec {
+			rows.Close()
+			return fmt.Errorf("worker function %s must be SECURITY DEFINER with empty search_path and no PUBLIC EXECUTE", signature)
+		}
+		seen[signature] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate worker function privileges: %w", err)
+	}
+	rows.Close()
+	for signature := range wantExec {
+		if !seen[signature] {
+			return fmt.Errorf("worker database role %q is missing EXECUTE on %s", roleName, signature)
+		}
+	}
 	return nil
 }

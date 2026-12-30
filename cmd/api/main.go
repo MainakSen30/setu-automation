@@ -63,6 +63,10 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load invitation config: %w", err)
 	}
+	keyring, err := organisation.LoadOutboxKeyring()
+	if err != nil {
+		return fmt.Errorf("load invitation outbox keyring: %w", err)
+	}
 	invitationSender, err := organisation.NewInvitationSender(authCfg.DevEmailDir)
 	if err != nil {
 		return fmt.Errorf("configure invitation delivery: %w", err)
@@ -71,9 +75,39 @@ func run(logger *slog.Logger) error {
 		pool,
 		organisation.WithInvitationTTL(invitationTTL),
 		organisation.WithInvitationSender(invitationSender),
+		organisation.WithOutboxKeyring(keyring),
 	)
 	if err != nil {
 		return fmt.Errorf("configure organisations: %w", err)
+	}
+
+	// In-process worker uses a separate dedicated role and pool; no migration
+	// credentials are ever passed to it.
+	var worker *organisation.OutboxWorker
+	if workerCfg, err := database.LoadWorkerConfig(); err == nil {
+		workerPool, err := database.New(ctx, workerCfg)
+		if err != nil {
+			return fmt.Errorf("connect worker database: %s", workerCfg.Redact(err.Error()))
+		}
+		defer workerPool.Close()
+		if err := database.VerifyWorkerRole(ctx, workerPool); err != nil {
+			return fmt.Errorf("verify worker database role: %w", err)
+		}
+		outboxCfg, err := organisation.LoadWorkerConfig()
+		if err != nil {
+			return fmt.Errorf("load outbox worker config: %w", err)
+		}
+		worker, err = organisation.NewOutboxWorker(workerPool, keyring, invitationSender, outboxCfg, logger)
+		if err != nil {
+			return fmt.Errorf("configure outbox worker: %w", err)
+		}
+		go func() {
+			if err := worker.Run(ctx); err != nil {
+				logger.Error("outbox worker stopped", "error", err)
+			}
+		}()
+	} else if os.Getenv(database.EnvWorkerDatabaseURL) != "" {
+		return fmt.Errorf("load worker config: %w", err)
 	}
 
 	srv := httpserver.New(cfg, logger, httpserver.Dependencies{

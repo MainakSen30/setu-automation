@@ -16,8 +16,10 @@ admin_user="setu_legacy_admin"
 admin_password="$(openssl rand -hex 24)"
 migration_password="$(openssl rand -hex 24)"
 runtime_password="$(openssl rand -hex 24)"
+worker_password="$(openssl rand -hex 24)"
 export SETU_MIGRATION_DB_PASSWORD="$migration_password"
 export SETU_RUNTIME_DB_PASSWORD="$runtime_password"
+export SETU_WORKER_DB_PASSWORD="$worker_password"
 
 psql_admin() {
     local db="$1"
@@ -64,6 +66,7 @@ for _ in 1 2; do
     docker exec -i \
         -e SETU_MIGRATION_DB_PASSWORD \
         -e SETU_RUNTIME_DB_PASSWORD \
+        -e SETU_WORKER_DB_PASSWORD \
         "$container" psql -v ON_ERROR_STOP=1 -q \
         -U "$admin_user" -d setu_legacy_fixture \
         < "$repo_root/scripts/bootstrap-local-db.sql" >/dev/null
@@ -76,7 +79,7 @@ DECLARE
 BEGIN
     SELECT string_agg(rolname, ', ') INTO bad_roles
     FROM pg_catalog.pg_roles
-    WHERE rolname IN ('setu_migration', 'setu_runtime')
+    WHERE rolname IN ('setu_migration', 'setu_runtime', 'setu_worker')
       AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls);
     IF bad_roles IS NOT NULL THEN
         RAISE EXCEPTION 'roles have forbidden attributes: %', bad_roles;
@@ -84,6 +87,11 @@ BEGIN
 
     IF pg_catalog.pg_has_role('setu_runtime', 'setu_migration', 'MEMBER') THEN
         RAISE EXCEPTION 'setu_runtime is still a member of setu_migration';
+    END IF;
+
+    IF pg_catalog.pg_has_role('setu_worker', 'setu_migration', 'MEMBER')
+       OR pg_catalog.pg_has_role('setu_worker', 'setu_runtime', 'MEMBER') THEN
+        RAISE EXCEPTION 'setu_worker must not be a member of setu_migration or setu_runtime';
     END IF;
 
     IF (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'setu_legacy_fixture') <> 'setu_migration' THEN

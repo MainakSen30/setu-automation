@@ -13,6 +13,7 @@
 
 \getenv migration_password SETU_MIGRATION_DB_PASSWORD
 \getenv runtime_password SETU_RUNTIME_DB_PASSWORD
+\getenv worker_password SETU_WORKER_DB_PASSWORD
 
 SELECT CASE WHEN length(:'migration_password') > 0 THEN 'true' ELSE 'false' END AS migration_password_ok \gset
 \if :migration_password_ok
@@ -25,6 +26,13 @@ SELECT CASE WHEN length(:'runtime_password') > 0 THEN 'true' ELSE 'false' END AS
 \if :runtime_password_ok
 \else
 \echo 'SETU_RUNTIME_DB_PASSWORD must be set to a non-empty local password'
+\quit 1
+\endif
+
+SELECT CASE WHEN length(:'worker_password') > 0 THEN 'true' ELSE 'false' END AS worker_password_ok \gset
+\if :worker_password_ok
+\else
+\echo 'SETU_WORKER_DB_PASSWORD must be set to a non-empty local password'
 \quit 1
 \endif
 
@@ -52,11 +60,33 @@ SELECT format(
 )
 \gexec
 
--- The runtime role must never inherit or be a member of the migration role.
+SELECT 'CREATE ROLE setu_worker'
+WHERE NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setu_worker'
+)
+\gexec
+
+SELECT format(
+    'ALTER ROLE setu_worker WITH LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS',
+    :'worker_password'
+)
+\gexec
+
+-- Runtime and worker roles must never inherit or be members of each other or
+-- of the migration role.
 DO $bootstrap$
 BEGIN
     IF pg_has_role('setu_runtime', 'setu_migration', 'MEMBER') THEN
         EXECUTE 'REVOKE setu_migration FROM setu_runtime';
+    END IF;
+    IF pg_has_role('setu_worker', 'setu_migration', 'MEMBER') THEN
+        EXECUTE 'REVOKE setu_migration FROM setu_worker';
+    END IF;
+    IF pg_has_role('setu_worker', 'setu_runtime', 'MEMBER') THEN
+        EXECUTE 'REVOKE setu_runtime FROM setu_worker';
+    END IF;
+    IF pg_has_role('setu_runtime', 'setu_worker', 'MEMBER') THEN
+        EXECUTE 'REVOKE setu_worker FROM setu_runtime';
     END IF;
 END
 $bootstrap$;

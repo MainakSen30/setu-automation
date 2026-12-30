@@ -32,12 +32,25 @@ jq -e '
 jq -e '
     (.services.api.environment | has("SETU_DATABASE_URL"))
     and (.services.api.environment.SETU_DATABASE_URL | startswith("postgres://setu_runtime:"))
+    and (.services.api.environment | has("SETU_WORKER_DATABASE_URL"))
+    and (.services.api.environment.SETU_WORKER_DATABASE_URL | startswith("postgres://setu_worker:"))
+    and (.services.api.environment.SETU_OUTBOX_KEYRING_FILE == "/run/secrets/setu_outbox_keyring.json")
     and (.services.api.environment | has("SETU_MIGRATION_DATABASE_URL") | not)
     and (.services.api.environment | has("SETU_MIGRATION_DB_PASSWORD") | not)
+    and (.services.api.environment | has("SETU_WORKER_DB_PASSWORD") | not)
     and (.services.api.environment | has("POSTGRES_PASSWORD") | not)
     and (.services.api.environment | has("PGPASSWORD") | not)
     and (.services.api.environment | to_entries | all((.value | contains("setu_migration:")) | not))
-' "$config" >/dev/null || fail "API environment must use setu_runtime and contain no migration/admin credentials"
+' "$config" >/dev/null || fail "API environment must use setu_runtime and setu_worker, mount the outbox keyring, and contain no migration/admin credentials"
+
+jq -e '
+    (.services.api.volumes | any(
+        .type == "bind" and .read_only == true
+        and .target == "/run/secrets/setu_outbox_keyring.json"
+        and (.source | endswith("outbox-keyring.json"))
+    ))
+    and (.services.bootstrap.environment | has("SETU_WORKER_DB_PASSWORD"))
+' "$config" >/dev/null || fail "API must bind-mount the outbox keyring read-only and bootstrap must receive SETU_WORKER_DB_PASSWORD"
 
 # Separate service roles/commands: migrate is a one-shot CLI override, API is long-running.
 jq -e '

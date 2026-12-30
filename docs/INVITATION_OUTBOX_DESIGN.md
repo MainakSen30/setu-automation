@@ -1,10 +1,25 @@
 # Setu P1.4a — Durable Invitation Outbox Architecture & Security Design
 
-**Status:** Design proposal for review. P1.4a makes **no** implementation changes: no migrations, application code, workers, email providers, roles, or infrastructure. Implementation is phased in P1.4b–P1.4d below.
+**Status:** Approved P1.4a design proposal (no implementation in P1.4a). P1.4b implemented the core outbox below; see **Implementation reconciliation (P1.4b)** for the deliberate deltas from this original proposal. Further phasing is in P1.4b–P1.4d below.
 
 ---
 
-## 1. Where invitation creation and delivery happen today
+## Implementation reconciliation (P1.4b)
+
+P1.4b implemented the design above with these deliberate refinements, which take precedence wherever the original proposal differs:
+
+- **Token and ciphertext:** the encrypted plaintext is the exact 43-character base64url token string (not its 32 decoded bytes), so `encrypted_payload` is `12-byte nonce || 43-byte token || 16-byte GCM tag = 71 bytes`. `token_hash` remains `SHA-256` over the same base64url string.
+- **AAD:** canonical length-prefixed encoding over domain separator, `key_version`, `outbox_id`, `invitation_id`, `organisation_id`, `token_hash`, `email`, `role`, `created_at` and `expires_at` (UTC microseconds). `key_version` is authoritative from the database column, not from AAD.
+- **Two-phase definer enqueue:** PostgreSQL cannot `CREATE OR REPLACE` a function with a changed signature, so the old 4-argument `setu_create_invitation` is dropped and replaced by `setu_reserve_invitation(text,text,bytea,integer,uuid,uuid,text)` + `setu_insert_invitation_outbox(uuid,uuid,text,bytea)` inside one transaction. The API pre-generates both UUIDs; `setu_reserve_invitation` takes `FOR UPDATE` on the `organisations` row (consistent lock order) and returns authoritative `created_at`/`expires_at` via `clock_timestamp()` after lock acquisition, eliminating the AAD circular dependency and timestamp inversion under contention.
+- **Accept/revoke cancellation:** `invitation_outbox_cancel_check` on `organisation_invitations` calls `setu_cancel_invitation_outbox` immediately when `accepted_at` or `revoked_at` is set, in addition to claim-time and pre-send invalidation.
+- **Claim signature and attempt cap:** `setu_claim_invitation_outbox(integer,integer,text)` takes no caller-supplied `max_attempts`; the column default/check (`max_attempts = 8`) is the single authoritative limit. Exhausted lease reclamations transition directly to `permanent_failed` with crypto-shred.
+- **Worker functions:** `setu_worker` has `EXECUTE` on five narrow definer functions (adding `setu_release_invitation_outbox(uuid,uuid)` for graceful shutdown releases); `VerifyWorkerRole` asserts this exact set, role attributes, zero direct table privileges, no role membership, `search_path=""` and no `PUBLIC EXECUTE`.
+- **Keyring file mode:** `LoadKeyring` requires `mode & 0o077 == 0` (owner-only access); local dev generates `0444` in a `0700` directory so the non-root Compose API user (`10001:10001`) can read the read-only bind mount, with group/other write bits clear and parent directory not traversable by others.
+- **State constraints:** `encrypted_payload` is nullable (NULL == crypto-shredded), `payload_purged_at` records shred time, and a `SECURITY DEFINER` trigger enforces the state transition graph. Per-organisation active cap is 100 pending/processing/retryable_failed rows.
+- **Scope:** P1.4b retains `InvitationSender` for development delivery (with optional `SendInvitationWithKey` idempotency), adds no production email provider, webhooks, Redis, general-purpose outbox, auth/password-reset outbox, MFA, OAuth or frontend. Worker runs in-process under `SETU_WORKER_DATABASE_URL`; `cmd/migrate` applies migrations explicitly (no startup auto-migrations). The `000007` down migration is intentionally destructive to outbox rows while restoring exact 000006 function bodies and ACLs.
+---
+
+## 1. Where invitation creation and delivery happened before P1.4b (P1.4a baseline)
 
 Inspected: `internal/organisation/{invitation_service.go,invitation_email.go,tokens.go,types.go,service.go,config.go,errors.go,errors_map.go}`, `internal/httpserver/membership_http.go`, `internal/platform/database/{database.go,tenant_context.go,runtime_role.go,config.go}`, `migrations/000004*`, `000005*`, `000006*`, `cmd/api/main.go`, `internal/auth/email.go`, `scripts/bootstrap-local-db.sql`, `compose.yaml`, `Makefile`, `.github/workflows/ci.yml`, `docs/ARCHITECTURE.md`, `docs/DATABASE.md`, `README.md`.
 

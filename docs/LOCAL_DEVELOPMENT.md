@@ -11,7 +11,7 @@ The stack is designed for Docker Compose v2 with Colima on macOS (Docker Desktop
 | `postgres` | `postgres:18-alpine` | Local PostgreSQL 18 database | `127.0.0.1:${SETU_POSTGRES_PORT:-5432}` | Named volume `setu_postgres_data` at `/var/lib/postgresql` |
 | `bootstrap` | `postgres:18-alpine` | One-shot, idempotent local role/bootstrap SQL | none | none (SQL file mounted read-only) |
 | `migrate` | `setu-backend:local` | One-shot, **explicit** migration command | none | none |
-| `api` | `setu-backend:local` | Setu HTTP API (runtime role only) | `127.0.0.1:${SETU_API_PORT:-8090}` | Named volume `setu_dev_email_data` at `/var/lib/setu/email` (development email outbox) |
+| `api` | `setu-backend:local` | Setu HTTP API (runtime role) and in-process encrypted invitation outbox worker (`setu_worker` role) | `127.0.0.1:${SETU_API_PORT:-8090}` | Named volume `setu_dev_email_data` at `/var/lib/setu/email` (development email outbox) |
 
 `bootstrap` and `migrate` are one-shot tools under the Compose `tools` profile. They are normally invoked explicitly with `docker compose run --rm <service>` (or the Make targets below), which also works without enabling the profile manually. `docker compose up -d` with no service name starts `postgres` **and** `api`; use the targeted commands below so the API starts only after bootstrap and migrations have been applied.
 
@@ -54,6 +54,8 @@ The variables have distinct roles:
 | `SETU_POSTGRES_VOLUME`, `SETU_DEV_EMAIL_VOLUME` | Compose named-volume `name:` fields | Default `setu_postgres_data` and `setu_dev_email_data`. Because Compose `volumes.<key>.name` is an explicit name (which ignores `-p`), isolated runs/CI must override these too — see [Isolated verification](#isolated-verification-separate-projects-volumes-and-ports). |
 | `SETU_MIGRATION_DB_PASSWORD` | `bootstrap` (provisions the role), `migrate` (builds the migration URL) | Password for the dedicated local schema-owning role `setu_migration`. Never present in the API container. |
 | `SETU_RUNTIME_DB_PASSWORD` | `bootstrap` (provisions the role), `api` (builds the runtime URL) | Password for the restricted local runtime role `setu_runtime`. Never present in the migration container. |
+| `SETU_WORKER_DB_PASSWORD` | `bootstrap` (provisions the role), `api` (builds the worker URL) | Password for the restricted local worker role `setu_worker`; defaults to `${SETU_RUNTIME_DB_PASSWORD}-worker`. Never present in the migration container. |
+| `SETU_OUTBOX_KEYRING_FILE` | `api` (read-only bind mount at `/run/secrets/setu_outbox_keyring.json`) | Path to the versioned AES-256-GCM keyring JSON (default `./.local/outbox-keyring.json`). Generate it with `make generate-keyring` / `scripts/generate-local-keyring.sh` before starting `api`; the file is created with mode `0444` in a `0700` directory and is git-ignored. |
 | `SETU_MIGRATION_DATABASE_URL` | Host-side `go run ./cmd/migrate` only | Keep it in sync with the migration role password and `SETU_POSTGRES_PORT`. Compose builds its own in-container URL with hostname `postgres`. |
 | `SETU_DATABASE_URL` | Host-side `go run ./cmd/api` only | Keep it in sync with the runtime role password and `SETU_POSTGRES_PORT`. Compose builds its own in-container URL with hostname `postgres`. |
 
@@ -64,6 +66,7 @@ Container credentials come from the local `.env` through Compose interpolation. 
 - **Bootstrap/admin role** — `POSTGRES_USER`, created and owned by the local `postgres` container. Used only to run `scripts/bootstrap-local-db.sql` (and ad-hoc local administration). It is not used by the API or by migrations.
 - **Migration role** — `setu_migration`, created by the bootstrap script with `LOGIN`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`. It owns the local database, the `public` schema and the schema objects created by migrations, and is the only role used by `cmd/migrate` in the local stack. Its password is never given to the API container.
 - **Runtime role** — `setu_runtime`, created by the bootstrap script with the same restricted attributes and explicitly not a member of `setu_migration`. It owns no tables, cannot create objects in `public`, and receives only the narrow grants made by migrations (including `SELECT` on the tenant tables and `EXECUTE` on the `SECURITY DEFINER` functions). It is the only database role given to the API container.
+- **Worker role** — `setu_worker`, created by the bootstrap script with the same restricted attributes and explicitly not a member of `setu_migration`. It has zero direct table privileges and only `EXECUTE` on the five narrow `SECURITY DEFINER` outbox functions granted by `000007_invitation_outbox`. The API process uses it for the in-process invitation outbox worker.
 
 ## Local workflow
 
@@ -103,7 +106,16 @@ Run the commands from the repository root. Make targets wrap the equivalent `doc
 
    `bootstrap` waits for PostgreSQL to be healthy, then runs `scripts/bootstrap-local-db.sql` once. It is safe to re-run: it creates the roles if missing or updates their passwords/attributes, ensures `setu_runtime` is not a member of `setu_migration`, and transfers ownership of the local database, `public` schema and any pre-existing public objects owned by the bootstrap role to `setu_migration`. Passwords are read from environment variables by `psql` and quoted with SQL literal formatting rather than interpolated by a shell. Re-run it after changing `SETU_MIGRATION_DB_PASSWORD` or `SETU_RUNTIME_DB_PASSWORD` in `.env`. It never runs migrations and never provisions production roles.
 
-5. **Run migrations explicitly** (never on API startup):
+5. **Generate the local outbox keyring**:
+
+   ```sh
+   make generate-keyring
+   # equivalent: ./scripts/generate-local-keyring.sh
+   ```
+
+   The keyring file is written to `.local/outbox-keyring.json` (git-ignored, mode `0444` in a `0700` directory) unless `SETU_OUTBOX_KEYRING_FILE` points elsewhere. Production requires a versioned JSON keyring (`{"current":"k1","keys":{"k1":"<base64url 32 bytes>"}}`) with owner-only permissions; never commit real keys.
+
+6. **Run migrations explicitly** (never on API startup):
 
    ```sh
    make migrate ARGS="up"
@@ -113,9 +125,9 @@ Run the commands from the repository root. Make targets wrap the equivalent `doc
    make migrate ARGS="down 1"   # deliberate rollback; can remove data
    ```
 
-   The `migrate` service receives only `SETU_MIGRATION_DATABASE_URL` (built from the in-network hostname `postgres` and the `setu_migration` credentials). `000004_tenant_isolation_rls` needs `setu_runtime` to exist before it runs, so always run bootstrap first. Migrations are explicit one-shot commands; the API never applies them.
+   The `migrate` service receives only `SETU_MIGRATION_DATABASE_URL` (built from the in-network hostname `postgres` and the `setu_migration` credentials). `000004_tenant_isolation_rls` needs `setu_runtime` to exist and `000007_invitation_outbox` needs `setu_worker` to exist before they run, so always run bootstrap first. Migrations are explicit one-shot commands; the API never applies them.
 
-6. **Start the API**:
+7. **Start the API**:
 
    ```sh
    make api-up
@@ -123,9 +135,9 @@ Run the commands from the repository root. Make targets wrap the equivalent `doc
    make ps
    ```
 
-   The `api` service receives only the runtime database URL (`setu_runtime`), not the admin or migration credentials. It verifies the runtime role and RLS/grants at startup and fails fast if migrations have not been applied or if it is given a privileged/migration URL.
+   The `api` service receives the runtime database URL (`setu_runtime`) and the restricted worker URL (`setu_worker`), not the admin or migration credentials. It verifies both roles, RLS/grants and the outbox keyring at startup and fails fast if migrations have not been applied or if it is given a privileged/migration URL. The in-process worker decrypts queued invitation tokens and writes delivered files through the development `InvitationSender`.
 
-7. **Verify health and inspect logs**:
+8. **Verify health and inspect logs**:
 
    ```sh
    curl -i http://127.0.0.1:8090/health   # or your SETU_API_PORT
@@ -135,14 +147,14 @@ Run the commands from the repository root. Make targets wrap the equivalent `doc
    # equivalent: docker compose logs -f api
    ```
 
-   Local API defaults in Compose are `SETU_ENV=development`, `SETU_AUTH_COOKIE_SECURE=false`, `SETU_AUTH_DEV_EMAIL_DIR=/var/lib/setu/email` and `SETU_INVITATION_TTL=168h`. These are for plain-HTTP container development only; production defaults in the application remain secure. Verification and invitation emails are written as mode-`0600` JSON files into the `setu_dev_email_data` volume; inspect them locally with:
+   Local API defaults in Compose are `SETU_ENV=development`, `SETU_AUTH_COOKIE_SECURE=false`, `SETU_AUTH_DEV_EMAIL_DIR=/var/lib/setu/email`, `SETU_INVITATION_TTL=168h` and `SETU_OUTBOX_KEYRING_FILE=/run/secrets/setu_outbox_keyring.json`. These are for plain-HTTP container development only; production defaults in the application remain secure. Verification and invitation emails are written as mode-`0600` JSON files into the `setu_dev_email_data` volume; inspect them locally with:
 
    ```sh
    docker compose exec api sh -c 'ls -t /var/lib/setu/email'
    docker compose exec api sh -c 'cat /var/lib/setu/email/<file>.json'
    ```
 
-8. **Stop or reset** — see [Lifecycle and persistence](#lifecycle-and-persistence).
+9. **Stop or reset** — see [Lifecycle and persistence](#lifecycle-and-persistence).
 
 ### Running Go commands from the host instead
 
@@ -157,6 +169,8 @@ go run ./cmd/migrate up
 SETU_ENV=development \
 SETU_AUTH_COOKIE_SECURE=false \
 SETU_AUTH_DEV_EMAIL_DIR=/tmp/setu-dev-email \
+SETU_OUTBOX_KEYRING_FILE=./.local/outbox-keyring.json \
+SETU_WORKER_DATABASE_URL="postgres://setu_worker:${SETU_WORKER_DB_PASSWORD:-${SETU_RUNTIME_DB_PASSWORD}-worker}@127.0.0.1:${SETU_POSTGRES_PORT:-5432}/setu?sslmode=disable" \
 go run ./cmd/api
 ```
 
@@ -178,7 +192,7 @@ PostgreSQL data lives in the named volume `setu_postgres_data` (mounted at `/var
 
 ## Integration tests against a disposable database
 
-Integration tests use Go's `integration` build tag and require a disposable database named with a `_test` suffix. They reset only the six migrated tables, the migration state table, helper functions/policies and temporary probe tables; never point them at shared, staging or production data.
+Integration tests use Go's `integration` build tag and require a disposable database named with a `_test` suffix. They reset only the migrated tables, the migration state table, helper functions/policies and temporary probe tables; never point them at shared, staging or production data.
 
 With the local stack running and bootstrapped:
 
@@ -188,7 +202,7 @@ make test-integration
 ```
 
 - `make test-db` runs `scripts/create-test-db.sql` in the `postgres` container as the local bootstrap/admin role; it creates `setu_test` (owned by `setu_migration`) if missing and leaves existing data intact.
-- `make test-integration` sources `$(ENV_FILE)` (which is `$(COMPOSE_ENV_FILE)` when `COMPOSE_ENV_FILE` is set, otherwise `.env`), sets `SETU_TEST_DATABASE_URL` (the `setu_migration` role) and `SETU_TEST_RUNTIME_DATABASE_URL` (the `setu_runtime` role) to `127.0.0.1:${SETU_POSTGRES_PORT:-5432}/setu_test`, and runs `go test -tags integration -count=1 ./...`. Both URLs must point at the same `_test` database; the tests enforce this. Note `test-integration` itself does not fail on skips if URLs were overridden externally — CI runs `go test -tags integration -count=1 -v` explicitly and fails on any `--- SKIP` line.
+- `make test-integration` sources `$(ENV_FILE)` (which is `$(COMPOSE_ENV_FILE)` when `COMPOSE_ENV_FILE` is set, otherwise `.env`), sets `SETU_TEST_DATABASE_URL` (the `setu_migration` role), `SETU_TEST_RUNTIME_DATABASE_URL` (the `setu_runtime` role) and `SETU_TEST_WORKER_DATABASE_URL` (the `setu_worker` role) to `127.0.0.1:${SETU_POSTGRES_PORT:-5432}/setu_test`, and runs `go test -tags integration -count=1 ./...`. Both URLs must point at the same `_test` database; the tests enforce this. Note `test-integration` itself does not fail on skips if URLs were overridden externally — CI runs `go test -tags integration -count=1 -v` explicitly and fails on any `--- SKIP` line.
 - Only `internal/platform/database` currently contains `integration`-tagged files, and those tests reset shared schema objects in `setu_test`. Never run two integration suites concurrently against the same `setu_test` database.
 
 Manual equivalents:
@@ -199,6 +213,7 @@ docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -v O
 set -a; . ./.env; set +a
 SETU_TEST_DATABASE_URL="postgres://setu_migration:${SETU_MIGRATION_DB_PASSWORD}@127.0.0.1:${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
 SETU_TEST_RUNTIME_DATABASE_URL="postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD}@127.0.0.1:${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
+SETU_TEST_WORKER_DATABASE_URL="postgres://setu_worker:${SETU_WORKER_DB_PASSWORD:-${SETU_RUNTIME_DB_PASSWORD}-worker}@127.0.0.1:${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
   go test -tags integration -count=1 ./...
 ```
 
@@ -323,18 +338,18 @@ The CI workflow is `.github/workflows/ci.yml` and runs on GitHub-hosted `ubuntu-
 
 CI does not use `services:` for PostgreSQL because GitHub Actions service containers require static credentials in job env before step-level masking and share a fixed port mapping. Instead, `integration` runs `docker run` itself so every credential is generated per run:
 
-1. **Per-run passwords and masking:** `POSTGRES_PASSWORD` (admin `setu_ci_admin`), `SETU_MIGRATION_DB_PASSWORD` and `SETU_RUNTIME_DB_PASSWORD` are generated with `openssl rand -hex 24`, registered with GitHub log masking via `::add-mask::<value>` (and the constructed URLs masked as well), and written to `$GITHUB_ENV` so later steps inherit them without appearing in command lines or diffs. No repository secrets are configured or required.
+1. **Per-run passwords and masking:** `POSTGRES_PASSWORD` (admin `setu_ci_admin`), `SETU_MIGRATION_DB_PASSWORD`, `SETU_RUNTIME_DB_PASSWORD` and `SETU_WORKER_DB_PASSWORD` are generated with `openssl rand -hex 24`, registered with GitHub log masking via `::add-mask::<value>` (and the constructed URLs masked as well), and written to `$GITHUB_ENV` so later steps inherit them without appearing in command lines or diffs. No repository secrets are configured or required.
 2. **Disposable PostgreSQL 18:** `postgres:18-alpine` runs with `-p 127.0.0.1::5432` (ephemeral loopback port assigned by Docker, discovered via `docker port`), container name including `${{ github.run_id }}-${{ github.run_attempt }}`, `pg_isready` health check and a dedicated healthy-status wait loop (printing container logs to stderr only on failure — Postgres startup logs do not print passwords). `if: always()` removes it with `docker rm -fv`, deleting its anonymous volume on success, failure or cancellation.
-3. **Explicit provisioning and migration:** `scripts/bootstrap-local-db.sql` runs twice via `psql -v ON_ERROR_STOP=1` inside the container using the admin role; `scripts/create-test-db.sql` creates `setu_test` owned by `setu_migration`. A `DO` block asserts restricted role flags, `setu_runtime` non-membership in `setu_migration`, and `setu_test` ownership by `setu_migration`. `SETU_MIGRATION_DATABASE_URL="$SETU_TEST_DATABASE_URL" go run ./cmd/migrate up` applies migrations explicitly.
-4. **No superuser tests, no skipped tests:** `SETU_TEST_DATABASE_URL` uses `setu_migration` and `SETU_TEST_RUNTIME_DATABASE_URL` uses `setu_runtime` on the **same** `setu_test` database (satisfying the tests' `_test` suffix and same-database guards in `database_integration_test.go`). The API is never involved in these tests, and its role checks are exercised inside the integration suite itself (`TestRuntimeRolePrivilegesIntegration`, HTTP runtime tests, etc.).
+3. **Explicit provisioning and migration:** `scripts/bootstrap-local-db.sql` runs twice via `psql -v ON_ERROR_STOP=1` inside the container using the admin role; `scripts/create-test-db.sql` creates `setu_test` owned by `setu_migration`. A `DO` block asserts restricted role flags for `setu_migration`/`setu_runtime`/`setu_worker`, `setu_runtime` and `setu_worker` non-membership in `setu_migration`, and `setu_test` ownership by `setu_migration`. `SETU_MIGRATION_DATABASE_URL="$SETU_TEST_DATABASE_URL" go run ./cmd/migrate up` applies migrations explicitly.
+4. **No superuser tests, no skipped tests:** `SETU_TEST_DATABASE_URL` uses `setu_migration`, `SETU_TEST_RUNTIME_DATABASE_URL` uses `setu_runtime` and `SETU_TEST_WORKER_DATABASE_URL` uses `setu_worker` on the **same** `setu_test` database (satisfying the tests' `_test` suffix and same-database guards in `database_integration_test.go`). The API is never involved in these tests, and its role checks are exercised inside the integration suite itself (`TestRuntimeRolePrivilegesIntegration`, HTTP runtime tests, etc.).
 
 ### Docker, Compose and Makefile verification
 
-- **Docker smoke test** runs on a dedicated per-run bridge network (`setu-ci-docker-net-<run>-<attempt>`). PostgreSQL has no host port published (only reachable inside the isolated Docker network via alias `postgres`); `setu-migrate up` runs as a one-shot container from the built image with only `SETU_MIGRATION_DATABASE_URL`; `setu-api` runs with only `SETU_DATABASE_URL` (`setu_runtime`), `SETU_ENV=development`, `SETU_AUTH_COOKIE_SECURE=false`, `SETU_AUTH_DEV_EMAIL_DIR=/var/lib/setu/email` (directory is pre-chowned to `setu` in the image), plus `--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true` and a random loopback port. `/health` is polled with `curl -fsS` and checked for exact body `{"status":"ok"}`.
+- **Docker smoke test** runs on a dedicated per-run bridge network (`setu-ci-docker-net-<run>-<attempt>`). PostgreSQL has no host port published (only reachable inside the isolated Docker network via alias `postgres`); `setu-migrate up` runs as a one-shot container from the built image with only `SETU_MIGRATION_DATABASE_URL`; `setu-api` runs with `SETU_DATABASE_URL` (`setu_runtime`), `SETU_WORKER_DATABASE_URL` (`setu_worker`), `SETU_OUTBOX_KEYRING_FILE` (generated per-run via `scripts/generate-local-keyring.sh`), `SETU_ENV=development`, `SETU_AUTH_COOKIE_SECURE=false`, `SETU_AUTH_DEV_EMAIL_DIR=/var/lib/setu/email` (directory is pre-chowned to `setu` in the image), plus `--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true` and a random loopback port. `/health` is polled with `curl -fsS` and checked for exact body `{"status":"ok"}`.
 - **Compose config verification** (`scripts/verify-compose-config.sh <json-file>`) parses `docker compose --profile tools -f compose.yaml config --format json` with `jq` (GitHub `ubuntu-latest` includes `jq`; macOS users can `brew install jq` or run the check via a container). It asserts:
   - `postgres`, `bootstrap`, `migrate`, `api` all exist;
   - `migrate.environment` has **only** `SETU_MIGRATION_DATABASE_URL` starting with `postgres://setu_migration:`; `migrate.entrypoint == ["/usr/local/bin/setu-migrate"]` and `restart == "no"`;
-  - `api` has `SETU_DATABASE_URL` for `setu_runtime` and **no** `SETU_MIGRATION_DATABASE_URL`, `SETU_MIGRATION_DB_PASSWORD`, `POSTGRES_PASSWORD`, `PGPASSWORD` or any env value containing `setu_migration:`; API `entrypoint` is unset and `restart == "unless-stopped"`; `bootstrap` has `restart == "no"`;
+  - `api` has `SETU_DATABASE_URL` for `setu_runtime`, `SETU_WORKER_DATABASE_URL` for `setu_worker`, a read-only `outbox-keyring.json` bind mount, and **no** `SETU_MIGRATION_DATABASE_URL`, `SETU_MIGRATION_DB_PASSWORD`, `POSTGRES_PASSWORD`, `PGPASSWORD` or any env value containing `setu_migration:`; API `entrypoint` is unset and `restart == "unless-stopped"`; `bootstrap` has `restart == "no"`;
   - `postgres` and `api` each publish exactly one port bound to `127.0.0.1`; `migrate` and `bootstrap` publish none; no service uses `network_mode: host`;
   - no service is `privileged`, nothing mounts or references `docker.sock` (checks whole rendered JSON text), and `api` build args are empty;
   - non-Postgres services are `read_only: true`, drop `ALL` capabilities, set `no-new-privileges` and depend on `postgres` `condition: service_healthy`; `postgres` and `api` healthchecks exist.
@@ -452,6 +467,7 @@ CI uses GitHub-hosted `ubuntu-latest` (Docker + `jq` + `curl` + `python3` + Go `
    port="$(docker port "$cid" 5432/tcp | awk -F: 'NR==1{print $NF}')"
    export SETU_TEST_DATABASE_URL="postgres://setu_migration:${mig_pw}@127.0.0.1:${port}/setu_test?sslmode=disable"
    export SETU_TEST_RUNTIME_DATABASE_URL="postgres://setu_runtime:${run_pw}@127.0.0.1:${port}/setu_test?sslmode=disable"
+export SETU_TEST_WORKER_DATABASE_URL="postgres://setu_worker:${run_pw}-worker@127.0.0.1:${port}/setu_test?sslmode=disable"
    SETU_MIGRATION_DATABASE_URL="$SETU_TEST_DATABASE_URL" go run ./cmd/migrate up
    go test -tags integration -count=1 ./...
    go test -race -tags integration -count=1 ./internal/platform/database
@@ -488,7 +504,7 @@ CI uses GitHub-hosted `ubuntu-latest` (Docker + `jq` + `curl` + `python3` + Go `
 
 - The stack is **local development only**. There is no production secret manager, TLS, authentication proxy, firewall, backup or monitoring configuration, and no claim of production readiness.
 - Containers run without privileged mode, Docker socket mounts or host networking; ports publish only on `127.0.0.1`.
-- The API container receives only `SETU_DATABASE_URL` (`setu_runtime`), never `POSTGRES_*` or migration credentials. The migration container receives only `SETU_MIGRATION_DATABASE_URL` (`setu_migration`). Bootstrap receives the admin and role bootstrap passwords.
+- The API container receives `SETU_DATABASE_URL` (`setu_runtime`) and `SETU_WORKER_DATABASE_URL` (`setu_worker`), never `POSTGRES_*` or migration credentials. The migration container receives only `SETU_MIGRATION_DATABASE_URL` (`setu_migration`). Bootstrap receives the admin and role bootstrap passwords. The outbox keyring is bind-mounted read-only at `/run/secrets/setu_outbox_keyring.json`; never commit real keys.
 - Credentials live only in the untracked, mode-`0600` local `.env`; `.env.example` contains placeholders. Build context is filtered by `.dockerignore` and no credentials are passed as build arguments or baked into image layers. Container environment variables are still inspectable through the local Docker daemon — do not put real credentials there.
 - The local bootstrap SQL is not for shared or production databases. Production role provisioning and credential management remain manual/platform responsibilities and are intentionally not automated here.
 - PostgreSQL data and development email files are retained across ordinary stops/restarts in named volumes. Deleting volumes is destructive and must be deliberate.
@@ -505,6 +521,7 @@ CI uses GitHub-hosted `ubuntu-latest` (Docker + `jq` + `curl` + `python3` + Go `
 | `verify runtime database role: ...` at API startup | Migrations are not applied, or the API was not given `setu_runtime` credentials. Run bootstrap and `make migrate ARGS="up"`; never give the API the migration URL. |
 | API keeps restarting after a bare `docker compose up -d` | Bootstrap and migrations are explicit. Run `make bootstrap`, `make migrate ARGS="up"` (or recreate with `make api-up`). |
 | `password authentication failed` for `setu_migration`/`setu_runtime` | Passwords in `.env` and role passwords are out of sync; re-run `make bootstrap` to update the local roles from `.env`. For `POSTGRES_PASSWORD`, update the admin role or reset the disposable volume. |
-| Integration tests skipped or connection fails | Ensure `postgres` is healthy, `make bootstrap` ran, and `make test-db` created `setu_test`. Run with `-v` to confirm tests actually run; CI fails on any `--- SKIP` line. |
+| Integration tests skipped or connection fails | Ensure `postgres` is healthy, `make bootstrap` ran, and `make test-db` created `setu_test`. Integration tests fail (never skip) when `SETU_TEST_WORKER_DATABASE_URL` is missing. Run with `-v` to confirm tests actually run; CI fails on any `--- SKIP` line. |
+| `verify runtime database role` / API fails at startup on keyring or worker role | Run `make bootstrap` (provisions `setu_worker`), `make generate-keyring` and `make migrate ARGS="up"`; check `SETU_OUTBOX_KEYRING_FILE` permissions (`mode & 0o077 == 0`). |
 | `Dirty database version` | Fix the failing migration cause, then `make migrate ARGS="force <last-good-version>"`; see [DATABASE.md](DATABASE.md). |
 | Need to discard all local data | Only intentionally: `docker compose down -v` (destroys `setu_postgres_data` and `setu_dev_email_data`), then restart from step 2. |

@@ -3,8 +3,10 @@ package organisation
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,6 +78,21 @@ func NewFileInvitationSender(dir string) (*FileInvitationSender, error) {
 
 func (*FileInvitationSender) Available() bool { return true }
 
+// SendInvitationWithKey implements IdempotentInvitationSender for local dev:
+// the filename is derived from the outbox idempotency key so a repeated
+// delivery attempt reuses the same file instead of writing a duplicate.
+func (s *FileInvitationSender) SendInvitationWithKey(ctx context.Context, msg InvitationEmail, idempotencyKey string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(idempotencyKey))
+	name := "invitation-" + hex.EncodeToString(sum[:16]) + ".json"
+	if err := s.writeEmail(name, msg); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", err
+	}
+	return name, nil
+}
+
 type devInvitationEmail struct {
 	To               string    `json:"to"`
 	OrganisationName string    `json:"organisation_name"`
@@ -91,6 +108,14 @@ func (s *FileInvitationSender) SendInvitation(ctx context.Context, msg Invitatio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return fmt.Errorf("%w: generate dev invitation filename", ErrInvitationDeliveryUnavailable)
+	}
+	return s.writeEmail(fmt.Sprintf("invitation-%d-%s.json", time.Now().UnixNano(), hex.EncodeToString(suffix)), msg)
+}
+
+func (s *FileInvitationSender) writeEmail(name string, msg InvitationEmail) error {
 	payload, err := json.Marshal(devInvitationEmail{
 		To:               msg.To,
 		OrganisationName: msg.OrganisationName,
@@ -102,11 +127,6 @@ func (s *FileInvitationSender) SendInvitation(ctx context.Context, msg Invitatio
 	if err != nil {
 		return fmt.Errorf("%w: encode dev invitation email: %v", ErrInvitationDeliveryUnavailable, err)
 	}
-	suffix := make([]byte, 8)
-	if _, err := rand.Read(suffix); err != nil {
-		return fmt.Errorf("%w: generate dev invitation filename", ErrInvitationDeliveryUnavailable)
-	}
-	name := fmt.Sprintf("invitation-%d-%s.json", time.Now().UnixNano(), hex.EncodeToString(suffix))
 	path := filepath.Join(s.dir, name)
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)

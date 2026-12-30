@@ -25,7 +25,7 @@ func WithInvitationTTL(ttl time.Duration) Option {
 	return func(s *Service) { s.invitationTTL = ttl }
 }
 
-// WithInvitationSender sets the invitation delivery boundary.
+// WithInvitationSender sets the invitation delivery boundary used by the worker.
 func WithInvitationSender(sender InvitationSender) Option {
 	return func(s *Service) {
 		if sender != nil {
@@ -34,12 +34,19 @@ func WithInvitationSender(sender InvitationSender) Option {
 	}
 }
 
+// WithOutboxKeyring supplies the versioned AES-256-GCM keyring used to encrypt
+// invitation tokens before they are persisted in the outbox.
+func WithOutboxKeyring(keyring *Keyring) Option {
+	return func(s *Service) { s.outboxKeyring = keyring }
+}
+
 // Service implements organisation lifecycle, membership management and
 // invitations against PostgreSQL.
 type Service struct {
 	db               *pgxpool.Pool
 	invitationTTL    time.Duration
 	invitationSender InvitationSender
+	outboxKeyring    *Keyring
 }
 
 // NewService constructs an organisation service using an existing pool.

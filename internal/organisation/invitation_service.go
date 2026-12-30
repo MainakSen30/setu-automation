@@ -2,7 +2,6 @@ package organisation
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -10,10 +9,11 @@ import (
 	"example.com/setu/internal/platform/database"
 )
 
-// CreateInvitation creates a single pending invitation for an email and role,
-// revoking any previous pending invitation for the same organisation and email.
-// Delivery is synchronous inside the transaction: a delivery failure rolls back
-// the creation, so retries cannot leave duplicate invitations.
+// CreateInvitation reserves an invitation and its encrypted outbox row in one
+// transaction. The database returns authoritative IDs and timestamps acquired
+// under the organisation lock, so AES-256-GCM AAD binds the ciphertext to the
+// exact persisted data without clock inversion or a circular dependency.
+// No email is sent inside the transaction.
 func (s *Service) CreateInvitation(ctx context.Context, orgCtx Context, input CreateInvitationInput) (Invitation, error) {
 	if !orgCtx.HasAnyRole(RoleOwner, RoleAdmin) {
 		return Invitation{}, ErrPermissionDenied
@@ -26,7 +26,7 @@ func (s *Service) CreateInvitation(ctx context.Context, orgCtx Context, input Cr
 	if err != nil {
 		return Invitation{}, err
 	}
-	if !s.invitationSender.Available() {
+	if s.outboxKeyring == nil {
 		return Invitation{}, ErrInvitationDeliveryUnavailable
 	}
 
@@ -35,33 +35,60 @@ func (s *Service) CreateInvitation(ctx context.Context, orgCtx Context, input Cr
 		return Invitation{}, err
 	}
 	tokenHash := hashInvitationToken(rawToken)
+	invitationID, err := NewUUID()
+	if err != nil {
+		return Invitation{}, err
+	}
+	outboxID, err := NewUUID()
+	if err != nil {
+		return Invitation{}, err
+	}
+	keyVersion := s.outboxKeyring.ActiveVersion()
 
 	var invitation Invitation
 	err = database.WithOrganisationContext(ctx, s.db, orgCtx.UserID, orgCtx.Organisation.ID, func(tx pgx.Tx) error {
-		var roleStr string
+		var (
+			organisationID   string
+			reservedVersion  string
+			reservedOutboxID string
+			roleStr          string
+		)
 		err := tx.QueryRow(ctx, `
 			SELECT invitation_id::text, invitation_email, invitation_role,
-			       invited_by_user_id::text, invitation_expires_at, invitation_created_at
-			FROM public.setu_create_invitation($1, $2, $3, $4)
-		`, email, string(role), tokenHash[:], int(s.invitationTTL.Seconds())).Scan(
+			       invited_by_user_id::text, invitation_expires_at, invitation_created_at,
+			       outbox_id::text, organisation_id::text, key_version
+			FROM public.setu_reserve_invitation($1, $2, $3, $4, $5, $6, $7)
+		`, email, string(role), tokenHash[:], int(s.invitationTTL.Seconds()),
+			invitationID, outboxID, keyVersion).Scan(
 			&invitation.ID, &invitation.Email, &roleStr,
 			&invitation.InvitedByUserID, &invitation.ExpiresAt, &invitation.CreatedAt,
+			&reservedOutboxID, &organisationID, &reservedVersion,
 		)
 		if err != nil {
 			return err
 		}
 		invitation.Role = Role(roleStr)
 		invitation.UpdatedAt = invitation.CreatedAt
-		if err := s.invitationSender.SendInvitation(ctx, InvitationEmail{
-			To:               invitation.Email,
-			OrganisationName: orgCtx.Organisation.Name,
-			Role:             string(invitation.Role),
-			Token:            rawToken,
-			ExpiresAt:        invitation.ExpiresAt,
-		}); err != nil {
-			return fmt.Errorf("%w: send invitation email", ErrInvitationDeliveryUnavailable)
+
+		ciphertext, _, err := EncryptInvitationToken(s.outboxKeyring, AAD{
+			KeyVersion:     reservedVersion,
+			OutboxID:       reservedOutboxID,
+			InvitationID:   invitation.ID,
+			OrganisationID: organisationID,
+			TokenHash:      tokenHash,
+			Email:          invitation.Email,
+			Role:           string(invitation.Role),
+			CreatedAt:      invitation.CreatedAt,
+			ExpiresAt:      invitation.ExpiresAt,
+		}, rawToken)
+		if err != nil {
+			return ErrInvitationDeliveryUnavailable
 		}
-		return nil
+		_, err = tx.Exec(ctx,
+			"SELECT public.setu_insert_invitation_outbox($1, $2, $3, $4)",
+			reservedOutboxID, invitation.ID, reservedVersion, ciphertext,
+		)
+		return err
 	})
 	if err != nil {
 		return Invitation{}, mapServiceError(err, "create invitation")

@@ -33,6 +33,8 @@ func mapDomainPgError(err error) error {
 		return ErrAlreadyMember
 	case "setu_invalid_membership_state":
 		return ErrInvalidMembershipState
+	case "setu_outbox_cap_exceeded":
+		return ErrOutboxCapExceeded
 	}
 	if pgErr.Code == "23505" {
 		switch pgErr.ConstraintName {

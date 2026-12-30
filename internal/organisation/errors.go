@@ -38,9 +38,12 @@ var (
 	// ErrLastOwner is returned when a change would leave an organisation without
 	// an active owner.
 	ErrLastOwner = errors.New("organisation must have at least one active owner")
-	// ErrInvitationDeliveryUnavailable is returned when no invitation delivery
-	// mechanism is configured or delivery fails.
+	// ErrInvitationDeliveryUnavailable is returned when invitation encryption
+	// or delivery is not configured.
 	ErrInvitationDeliveryUnavailable = errors.New("email delivery unavailable")
+	// ErrOutboxCapExceeded is returned when an organisation has too many active
+	// outbox deliveries queued.
+	ErrOutboxCapExceeded = errors.New("invitation outbox capacity exceeded")
 )
 
 // ValidationError is a safe, client-facing validation failure. Messages never

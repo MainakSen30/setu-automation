@@ -65,4 +65,5 @@ test-integration: test-db
 	@set -eu; set -a; . "$(ENV_FILE)"; set +a; \
 	SETU_TEST_DATABASE_URL="postgres://setu_migration:$${SETU_MIGRATION_DB_PASSWORD}@127.0.0.1:$${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
 	SETU_TEST_RUNTIME_DATABASE_URL="postgres://setu_runtime:$${SETU_RUNTIME_DB_PASSWORD}@127.0.0.1:$${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
+	SETU_TEST_WORKER_DATABASE_URL="postgres://setu_worker:$${SETU_WORKER_DB_PASSWORD:-$${SETU_RUNTIME_DB_PASSWORD}-worker}@127.0.0.1:$${SETU_POSTGRES_PORT:-5432}/setu_test?sslmode=disable" \
 	go test -tags integration -count=1 ./...

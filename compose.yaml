@@ -43,6 +43,7 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env (see .env.example)}
       SETU_MIGRATION_DB_PASSWORD: ${SETU_MIGRATION_DB_PASSWORD:?set SETU_MIGRATION_DB_PASSWORD in .env (see .env.example)}
       SETU_RUNTIME_DB_PASSWORD: ${SETU_RUNTIME_DB_PASSWORD:?set SETU_RUNTIME_DB_PASSWORD in .env (see .env.example)}
+      SETU_WORKER_DB_PASSWORD: ${SETU_WORKER_DB_PASSWORD:-${SETU_RUNTIME_DB_PASSWORD}-worker}
     volumes:
       - ./scripts/bootstrap-local-db.sql:/scripts/bootstrap-local-db.sql:ro
     entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/scripts/bootstrap-local-db.sql"]
@@ -88,10 +89,13 @@ services:
       SETU_AUTH_DEV_EMAIL_DIR: /var/lib/setu/email
       SETU_INVITATION_TTL: ${SETU_INVITATION_TTL:-168h}
       SETU_DATABASE_URL: postgres://setu_runtime:${SETU_RUNTIME_DB_PASSWORD:?set SETU_RUNTIME_DB_PASSWORD in .env (see .env.example)}@postgres:5432/${POSTGRES_DB:-setu}?sslmode=disable
+      SETU_WORKER_DATABASE_URL: postgres://setu_worker:${SETU_WORKER_DB_PASSWORD:-${SETU_RUNTIME_DB_PASSWORD}-worker}@postgres:5432/${POSTGRES_DB:-setu}?sslmode=disable
+      SETU_OUTBOX_KEYRING_FILE: /run/secrets/setu_outbox_keyring.json
     ports:
       - "127.0.0.1:${SETU_API_PORT:-8090}:8090"
     volumes:
       - dev_email_data:/var/lib/setu/email
+      - ${SETU_OUTBOX_KEYRING_FILE:-./.local/outbox-keyring.json}:/run/secrets/setu_outbox_keyring.json:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/health"]
       interval: 10s

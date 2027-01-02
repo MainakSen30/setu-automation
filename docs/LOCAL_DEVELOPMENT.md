@@ -113,7 +113,7 @@ Run the commands from the repository root. Make targets wrap the equivalent `doc
    # equivalent: ./scripts/generate-local-keyring.sh
    ```
 
-   The keyring file is written to `.local/outbox-keyring.json` (git-ignored, mode `0444` in a `0700` directory) unless `SETU_OUTBOX_KEYRING_FILE` points elsewhere. Production requires a versioned JSON keyring (`{"current":"k1","keys":{"k1":"<base64url 32 bytes>"}}`) with owner-only permissions; never commit real keys.
+   The keyring file is written to `.local/outbox-keyring.json` (git-ignored, mode `0444` in a `0700` directory) unless `SETU_OUTBOX_KEYRING_FILE` points elsewhere. Because `LoadKeyring` requires owner-only permissions (`mode & 0o077 == 0`), `scripts/api-entrypoint.sh` copies the read-only `/run/secrets/setu_outbox_keyring.json` mount into the container's private tmpfs as mode `0400` owned by `10001:10001` before starting the API. Production requires a versioned JSON keyring (`{"current":"k1","keys":{"k1":"<base64url 32 bytes>"}}`) with owner-only permissions; never commit real keys.
 
 6. **Run migrations explicitly** (never on API startup):
 

@@ -10,6 +10,7 @@ Makefile
 docs
 web
 scripts
+!scripts/api-entrypoint.sh
 bin
 dist
 coverage.out

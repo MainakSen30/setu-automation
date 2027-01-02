@@ -34,9 +34,11 @@ RUN apk upgrade --no-cache && apk add --no-cache ca-certificates \
 COPY --from=build /out/setu-api /usr/local/bin/setu-api
 COPY --from=build /out/setu-migrate /usr/local/bin/setu-migrate
 COPY --chown=setu:setu migrations /app/migrations
+COPY scripts/api-entrypoint.sh /usr/local/bin/setu-entrypoint
 
 WORKDIR /app
 USER 10001:10001
 EXPOSE 8090
 
+ENTRYPOINT ["/usr/local/bin/setu-entrypoint"]
 CMD ["/usr/local/bin/setu-api"]
